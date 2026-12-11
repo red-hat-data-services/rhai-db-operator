@@ -1,5 +1,5 @@
 ARG BUILDER_IMAGE=registry.access.redhat.com/ubi9/go-toolset:latest
-ARG BASE_IMAGE=registry.access.redhat.com/ubi9/ubi-minimal:latest
+ARG BASE_IMAGE=registry.redhat.io/ubi9/ubi-minimal-pqc:9.9@sha256:997d9371fcf2630a422e1ea906025ef2fa1dda2a7b8b359482ca2af72f6b4005
 
 FROM ${BUILDER_IMAGE} AS builder
 ARG TARGETOS=linux
