@@ -34,7 +34,42 @@ import (
 
 	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/labels"
 )
+
+func TestDatabaseClaimLabeled(t *testing.T) {
+	g := NewWithT(t)
+	pred := controller.DatabaseClaimLabeled()
+	labeled := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Labels:      map[string]string{labels.ClaimNamespace: "app"},
+		Annotations: map[string]string{labels.ClaimName: "analytics"},
+	}}
+	plain := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "creds"}}
+
+	g.Expect(pred.Create(event.TypedCreateEvent[client.Object]{Object: labeled})).To(BeTrue())
+	g.Expect(pred.Create(event.TypedCreateEvent[client.Object]{Object: plain})).To(BeFalse())
+	g.Expect(pred.Delete(event.TypedDeleteEvent[client.Object]{Object: labeled})).To(BeTrue())
+	g.Expect(pred.Update(event.TypedUpdateEvent[client.Object]{ObjectOld: plain, ObjectNew: labeled})).To(BeTrue())
+	g.Expect(pred.Update(event.TypedUpdateEvent[client.Object]{ObjectOld: plain, ObjectNew: plain})).To(BeFalse())
+}
+
+func TestMapLabeledResourceToDatabaseClaim(t *testing.T) {
+	g := NewWithT(t)
+
+	labeled := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "cc-uid",
+			Namespace:   "opendatahub-db",
+			Labels:      map[string]string{labels.ClaimNamespace: "app"},
+			Annotations: map[string]string{labels.ClaimName: "analytics"},
+		},
+	}
+	g.Expect(controller.MapLabeledResourceToDatabaseClaim(context.Background(), labeled)).To(Equal(
+		[]reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: "app", Name: "analytics"}}},
+	))
+	g.Expect(controller.MapLabeledResourceToDatabaseClaim(context.Background(), nil)).To(BeEmpty())
+	g.Expect(controller.MapLabeledResourceToDatabaseClaim(context.Background(), &corev1.Secret{})).To(BeEmpty())
+}
 
 func TestBroadcastListMapper(t *testing.T) {
 	g := NewWithT(t)

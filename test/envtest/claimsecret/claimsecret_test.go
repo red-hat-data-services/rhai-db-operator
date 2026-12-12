@@ -14,12 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package claimsecret verifies Owns(Secret) drift healing (RHOAIENG-96275):
-// deleting a claim's credentials Secret re-provisions it promptly through
-// the watch, not the periodic requeue. The DatabaseClaim reconciler is
-// registered with a fake PostgreSQL client so provisioning completes without
-// a database; the provider controller is intentionally absent so its
-// reachability loop cannot overwrite the synthetic Reachable status.
+// Package claimsecret verifies DatabaseClaim credential publication in
+// envtest: Owns(Secret) drift healing, External ClientCertificate
+// publication once an issuance Secret appears, and Internal
+// ClientCertificate claims staying unprovisioned. The DatabaseClaim
+// reconciler is registered with a fake PostgreSQL client so provisioning
+// completes without a database; the provider controller is intentionally
+// absent so its reachability loop cannot overwrite the synthetic Reachable
+// status.
 package claimsecret
 
 import (
@@ -37,11 +39,13 @@ import (
 	fwapi "github.com/opendatahub-io/odh-platform-utilities/framework/api"
 	"github.com/opendatahub-io/odh-platform-utilities/framework/controller/conditions"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -102,11 +106,11 @@ func (f *fakePostgres) QueryRow(_ context.Context, sql string, args ...any) (pgx
 type boolRow struct{ v bool }
 
 func (r boolRow) Scan(dest ...any) error {
-	ptr, ok := dest[0].(*bool)
+	out, ok := dest[0].(*bool)
 	if !ok {
 		return fmt.Errorf("expected *bool")
 	}
-	*ptr = r.v
+	*out = r.v
 	return nil
 }
 
@@ -134,7 +138,11 @@ func quotedTail(sql string) string {
 	return sql[prev+1 : last]
 }
 
-func TestClaimSecretDriftHealing(t *testing.T) {
+func startDatabaseClaimEnv(
+	t *testing.T,
+	extraCRDs ...*apiextensionsv1.CustomResourceDefinition,
+) (context.Context, client.Client) {
+	t.Helper()
 	ctrl.SetLogger(logr.Discard())
 
 	gomegaCfg := support.LoadGomegaConfig()
@@ -144,6 +152,7 @@ func TestClaimSecretDriftHealing(t *testing.T) {
 
 	env := &envtest.Environment{
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "..", "config", "crd", "bases")},
+		CRDs:                  extraCRDs,
 		ErrorIfCRDPathMissing: true,
 	}
 	restCfg, err := env.Start()
@@ -159,8 +168,8 @@ func TestClaimSecretDriftHealing(t *testing.T) {
 
 	cfg, err := moduleconfig.Load()
 	g.Expect(err).NotTo(HaveOccurred())
-	// Keep the claim's periodic requeue longer than Eventually so a pass
-	// proves the Owns(Secret) watch fired.
+	// Keep the periodic requeue longer than Eventually so a pass proves a
+	// watch fired, not the timer.
 	cfg.DatabaseClaim.RetryInterval = gomegaCfg.EventuallyTimeout * 2
 
 	scheme, err := modulemanager.NewScheme()
@@ -177,6 +186,8 @@ func TestClaimSecretDriftHealing(t *testing.T) {
 		},
 		HealthProbeBindAddress: "0",
 		LeaderElection:         false,
+		// Each test starts its own claim controller in this process.
+		Controller: config.Controller{SkipNameValidation: new(true)},
 	})
 	g.Expect(err).NotTo(HaveOccurred())
 
@@ -203,7 +214,12 @@ func TestClaimSecretDriftHealing(t *testing.T) {
 	})
 	g.Expect(mgr.GetCache().WaitForCacheSync(ctx)).To(BeTrue())
 
-	cli := mgr.GetClient()
+	return ctx, mgr.GetClient()
+}
+
+func TestClaimSecretDriftHealing(t *testing.T) {
+	ctx, cli := startDatabaseClaimEnv(t)
+	g := NewWithT(t)
 
 	for _, name := range []string{"database-system", "drift-workload"} {
 		err := cli.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}})

@@ -79,7 +79,8 @@ const (
 	sqlSchemaOwnerComment = "" +
 		"SELECT obj_description(n.oid, 'pg_namespace') " +
 		"FROM pg_namespace n WHERE n.nspname = $1"
-	sqlSetRolePassword = `ALTER ROLE %s WITH PASSWORD %s`
+	sqlSetRolePassword   = `ALTER ROLE %s WITH PASSWORD %s`
+	sqlClearRolePassword = `ALTER ROLE %s WITH PASSWORD NULL`
 
 	// schemaOwnerMarkerPrefix ties a schema to the SchemaClaim UID that created
 	// it. Written in the same statement as CREATE SCHEMA so recovery can prove
@@ -94,6 +95,16 @@ const sqlEnsureRole = `DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %s) THEN
     CREATE ROLE %s WITH LOGIN PASSWORD %s;
+  END IF;
+END
+$$`
+
+// sqlEnsureCertLoginRole creates a LOGIN role with no password. Placeholders:
+// 1) role-as-literal (pg_roles lookup), 2) role-as-identifier (CREATE).
+const sqlEnsureCertLoginRole = `DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %s) THEN
+    CREATE ROLE %s WITH LOGIN PASSWORD NULL;
   END IF;
 END
 $$`
@@ -223,6 +234,31 @@ func SetRolePassword(ctx context.Context, cli Client, role string, password secr
 	// Same two consumers as EnsureRole: trace rendering and error projection.
 	ctx = withQuerySecrets(ctx, password)
 	_, err := cli.Exec(ctx, fmt.Sprintf(sqlSetRolePassword, QuoteIdentifier(role), QuoteLiteral(password.Reveal())))
+	return err
+}
+
+// EnsureCertLoginRole creates a PostgreSQL login role with no password if it
+// does not already exist. It is create-only: an existing role is left
+// unchanged, including any password it already has. Use ClearRolePassword
+// when a certificate-mode claim must force PASSWORD NULL after a create race.
+func EnsureCertLoginRole(ctx context.Context, cli Client, role string) error {
+	stmt := fmt.Sprintf(sqlEnsureCertLoginRole,
+		QuoteLiteral(role),
+		QuoteIdentifier(role),
+	)
+	_, err := cli.Exec(ctx, stmt)
+	if err != nil && IsDuplicateObject(err) {
+		return nil
+	}
+	return err
+}
+
+// ClearRolePassword removes the password from an existing PostgreSQL role so
+// password authentication cannot succeed. Certificate-mode claims call this
+// after EnsureCertLoginRole the way password claims call SetRolePassword
+// after EnsureRole.
+func ClearRolePassword(ctx context.Context, cli Client, role string) error {
+	_, err := cli.Exec(ctx, fmt.Sprintf(sqlClearRolePassword, QuoteIdentifier(role)))
 	return err
 }
 
