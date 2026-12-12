@@ -120,3 +120,106 @@ func (e ExtensionNotSupported) Error() string {
 		)
 	}
 }
+
+// ClientCertificateNotSupported is returned when a DatabaseClaim requests
+// ClientCertificate authentication but the selected provider is not opted in
+// or cannot serve verify-full client certificates.
+type ClientCertificateNotSupported struct {
+	Provider string
+	Detail   string
+}
+
+func (e ClientCertificateNotSupported) Error() string {
+	if e.Provider == "" {
+		if e.Detail == "" {
+			return "ClientCertificate authentication is not supported by the selected provider"
+		}
+		return fmt.Sprintf("ClientCertificate authentication is not supported: %s", e.Detail)
+	}
+	if e.Detail == "" {
+		return fmt.Sprintf("DatabaseProvider %q does not support ClientCertificate authentication", e.Provider)
+	}
+	return fmt.Sprintf("DatabaseProvider %q does not support ClientCertificate authentication: %s", e.Provider, e.Detail)
+}
+
+// ClientCertificateTLSNotReady is returned when the provider is opted in but
+// the server trust bundle is not yet usable for sslmode=verify-full.
+type ClientCertificateTLSNotReady struct {
+	Provider string
+}
+
+func (e ClientCertificateTLSNotReady) Error() string {
+	if e.Provider == "" {
+		return "provider server TLS is not ready for ClientCertificate authentication"
+	}
+	return fmt.Sprintf("DatabaseProvider %q server TLS is not ready for ClientCertificate authentication", e.Provider)
+}
+
+// ClientCertificateServerTrustInvalid is returned when ca.crt is present but
+// does not contain a parseable PEM certificate. Error() never includes the
+// CA bytes.
+type ClientCertificateServerTrustInvalid struct {
+	Provider string
+}
+
+func (e ClientCertificateServerTrustInvalid) Error() string {
+	if e.Provider == "" {
+		return "provider server CA is not a parseable PEM certificate"
+	}
+	return fmt.Sprintf("DatabaseProvider %q server CA is not a parseable PEM certificate", e.Provider)
+}
+
+// IssuerNotFound is returned when the cert-manager Issuer resolved from the
+// provider does not exist yet.
+type IssuerNotFound struct {
+	Name      string
+	Namespace string
+	Kind      string
+}
+
+func (e IssuerNotFound) Error() string {
+	kind := e.Kind
+	if kind == "" {
+		kind = "Issuer"
+	}
+	if e.Namespace == "" {
+		return fmt.Sprintf("%s %q not found", kind, e.Name)
+	}
+	return fmt.Sprintf("%s %q not found in namespace %q", kind, e.Name, e.Namespace)
+}
+
+// CertManagerUnavailable is returned when a ClientCertificate claim needs
+// cert-manager but its CRDs are not installed.
+type CertManagerUnavailable struct{}
+
+func (e CertManagerUnavailable) Error() string {
+	return "client certificates require cert-manager, but its CRDs are not installed"
+}
+
+// CertificateNotReady is returned when the cert-manager Certificate has not
+// produced a usable tls.crt/tls.key pair yet. Detail is empty while issuance
+// is still pending; a cert-manager Ready=False / failed attempt is included
+// so the claim message names the blocker.
+type CertificateNotReady struct {
+	Detail string
+}
+
+func (e CertificateNotReady) Error() string {
+	if e.Detail == "" {
+		return "client certificate is not ready"
+	}
+	return "client certificate is not ready: " + e.Detail
+}
+
+// CertificateInvalid is returned when issuance material cannot be published
+// (mismatched pair, wrong CN, or expired leaf).
+type CertificateInvalid struct {
+	Detail string
+}
+
+func (e CertificateInvalid) Error() string {
+	if e.Detail == "" {
+		return "client certificate is invalid"
+	}
+	return "client certificate is invalid: " + e.Detail
+}

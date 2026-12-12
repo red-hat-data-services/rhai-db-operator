@@ -33,7 +33,41 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/labels"
 )
+
+// MapLabeledResourceToDatabaseClaim enqueues the DatabaseClaim named by
+// claim-namespace label and claim-name annotation. Used for cert-manager
+// Certificates and issuance Secrets that cannot use ownerRef.
+func MapLabeledResourceToDatabaseClaim(_ context.Context, obj client.Object) []reconcile.Request {
+	if obj == nil {
+		return nil
+	}
+	ns, name := obj.GetLabels()[labels.ClaimNamespace], obj.GetAnnotations()[labels.ClaimName]
+	if ns == "" || name == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ns, Name: name}}}
+}
+
+// DatabaseClaimLabeled matches objects that carry claim identity (namespace
+// label and name annotation). The issuance Secret watch uses it so credential
+// Secret updates, which Owns already handles, are not hashed or mapped.
+func DatabaseClaimLabeled() predicate.Predicate {
+	labeled := func(obj client.Object) bool {
+		if obj == nil {
+			return false
+		}
+		return obj.GetLabels()[labels.ClaimNamespace] != "" && obj.GetAnnotations()[labels.ClaimName] != ""
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.TypedCreateEvent[client.Object]) bool { return labeled(e.Object) },
+		UpdateFunc: func(e event.TypedUpdateEvent[client.Object]) bool {
+			return labeled(e.ObjectOld) || labeled(e.ObjectNew)
+		},
+		DeleteFunc: func(e event.TypedDeleteEvent[client.Object]) bool { return labeled(e.Object) },
+	}
+}
 
 // BroadcastListMapper returns a map function that enqueues every object in the
 // provided list type whenever the watched dependency changes.

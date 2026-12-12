@@ -88,6 +88,48 @@ spec:
                       type: string
                     type: array
                     x-kubernetes-list-type: atomic
+                  clientAuth:
+                    description: |-
+                      ClientAuth opts this provider into ClientCertificate DatabaseClaims.
+                      When set, IssuerRef must name a namespaced Issuer in the operator
+                      namespace that the PostgreSQL endpoint trusts for client login.
+                      Presence of this block is the opt-in; omit it to keep password-only claims.
+                    properties:
+                      issuerRef:
+                        description: |-
+                          IssuerRef names the cert-manager Issuer in the operator namespace that
+                          issues claim client certificates. Kind defaults to Issuer; ClusterIssuer
+                          is not allowed. Group defaults to cert-manager.io; other groups are
+                          rejected. PostgreSQL must trust a client CA whose signing key is
+                          exclusive to this Issuer.
+                        properties:
+                          group:
+                            description: |-
+                              Group defaults to cert-manager.io when omitted. External clientAuth
+                              rejects any other value at admission and in the issuer resolver.
+                            maxLength: 63
+                            type: string
+                          kind:
+                            description: Kind defaults to Issuer when omitted.
+                            maxLength: 63
+                            type: string
+                          name:
+                            description: Name is the metadata.name of the referenced
+                              issuer.
+                            maxLength: 63
+                            type: string
+                        required:
+                        - name
+                        type: object
+                    required:
+                    - issuerRef
+                    type: object
+                    x-kubernetes-validations:
+                    - message: external clientAuth issuerRef.kind must be Issuer
+                      rule: '!has(self.issuerRef.kind) || self.issuerRef.kind == ''Issuer'''
+                    - message: external clientAuth issuerRef.group must be cert-manager.io
+                      rule: '!has(self.issuerRef.group) || self.issuerRef.group ==
+                        ''cert-manager.io'''
                   connectionSecretRef:
                     description: |-
                       ConnectionSecretRef points at a Secret holding admin-level connection
@@ -113,6 +155,13 @@ spec:
                   Internal configures a controller-owned instance. Mutually exclusive
                   with External.
                 properties:
+                  clientAuth:
+                    description: |-
+                      ClientAuth opts this provider into ClientCertificate DatabaseClaims.
+                      Presence of this block enables the opt-in; an empty object is valid.
+                      Requires server TLS. Issuer and PostgreSQL client-trust wiring are
+                      separate work.
+                    type: object
                   extensions:
                     description: |-
                       Extensions lists PostgreSQL extensions to make available inside the
@@ -257,7 +306,9 @@ spec:
                           self-signed issuer.
                         properties:
                           group:
-                            description: Group defaults to cert-manager.io when omitted.
+                            description: |-
+                              Group defaults to cert-manager.io when omitted. External clientAuth
+                              rejects any other value at admission and in the issuer resolver.
                             maxLength: 63
                             type: string
                           kind:
@@ -420,7 +471,9 @@ spec:
                       certificate flow.
                     properties:
                       group:
-                        description: Group defaults to cert-manager.io when omitted.
+                        description: |-
+                          Group defaults to cert-manager.io when omitted. External clientAuth
+                          rejects any other value at admission and in the issuer resolver.
                         maxLength: 63
                         type: string
                       kind:

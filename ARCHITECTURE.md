@@ -100,11 +100,11 @@ Both provider types are supported choices. Multiple providers allow administrato
 
 ## Credential contract
 
-When the operator fulfills a claim, it writes an `Opaque` Secret in the claim's namespace and annotates it with `opendatahub.io/connection-type-protocol: postgres`. Its stable fields are `host`, `port`, `user`, `password`, `dbname`, and `sslmode`; `SchemaClaim` adds `schema`, and providers with a CA add `ca.crt`. The Secret is a PostgreSQL Connection API artifact, so consumers use the same contract for claim-generated and administrator-authored credentials.
+When the operator fulfills a claim, it writes an `Opaque` Secret in the claim's namespace and annotates it with `opendatahub.io/connection-type-protocol: postgres`. Default (password) claims publish `host`, `port`, `user`, `password`, `dbname`, and `sslmode`. A `DatabaseClaim` may set `spec.auth.method: ClientCertificate` instead; that Secret omits `password`, sets `sslmode` to `verify-full`, and adds `tls.crt` and `tls.key`. `SchemaClaim` adds `schema` and always uses password credentials. Providers with a CA add `ca.crt` as server trust in both modes. The Secret is a PostgreSQL Connection API artifact, so consumers use the same contract for claim-generated and administrator-authored credentials.
 
 The contract exposes discrete fields and no composed URI. Drivers differ in URI syntax and schema handling, and a URI alongside its component fields would create two representations that could drift; consumers assemble the format their driver requires from the canonical fields. A `SchemaClaim` consumer must apply the `schema` value when connecting or qualifying its SQL.
 
-For TLS, Internal providers use cert-manager-issued server certificates (or a provider-scoped self-signed issuer), while External providers supply their CA and SSL mode through administrator configuration. The generated Secret carries trust material, not a filesystem path; each consumer mounts `ca.crt` and configures its driver's trust-root path.
+For TLS, Internal providers use cert-manager-issued server certificates (or a provider-scoped self-signed issuer), while External providers supply their CA and SSL mode through administrator configuration. The generated Secret carries trust material, not a filesystem path; each consumer mounts `ca.crt` (and, for ClientCertificate claims, `tls.crt`/`tls.key`) and configures its driver's paths.
 
 ## Repository components
 
@@ -144,7 +144,7 @@ At runtime, the operator depends on the Kubernetes API, controller-runtime, and 
 
 ## Lifecycle and security boundaries
 
-The operator creates a unique PostgreSQL role and password for each claim and stores the connection Secret only in that claim's namespace. The operator grants the role privileges only on the resources named by the claim. Kubernetes RBAC for claim creation determines which principals can request access to cluster-scoped providers; consuming workloads access their own namespace's Secret through their chosen Kubernetes mechanism.
+The operator creates a unique PostgreSQL role and credentials for each claim and stores the connection Secret only in that claim's namespace. The operator grants the role privileges only on the resources named by the claim. Kubernetes RBAC for claim creation determines which principals can request access to cluster-scoped providers; consuming workloads access their own namespace's Secret through their chosen Kubernetes mechanism. External ClientCertificate claims request certs from a namespaced Issuer in the operator namespace so a shared ClusterIssuer CA cannot mint another claim's login.
 
 For Internal providers, a NetworkPolicy restricts PostgreSQL ingress to namespaces with active provisioned claims. External-provider network isolation remains the administrator's responsibility. The operator sets TLS defaults per connection: in-cluster traffic to Internal backends uses `verify-full` when TLS is configured and `disable` otherwise; an External provider's administrator connection for provisioning defaults to `require` when its `sslmode` is unset. For claims bound to External providers, the consumer-side `sslmode` is governed by the administrator's provider configuration, not a platform-wide guarantee.
 
@@ -154,4 +154,4 @@ The operator keeps credentials out of logs and quotes SQL identifiers and litera
 
 Resource names and scope are deliberate API constraints: `DatabaseService` and `DatabaseProvider` are cluster-scoped, while `SchemaClaim` and `DatabaseClaim` are namespace-scoped. Kubernetes cannot change a released CRD's scope without introducing a new kind and migrating users. The fixed `DatabaseService` singleton name is `default-db-operator`. The API assumes PostgreSQL; there is no `spec.engine` field. Another engine would be a new architecture, not an enum value.
 
-The [Credential contract](#credential-contract) defines the fixed Secret key names. The initial configuration sets the default provider name to `rhai-db`, which remains stable once components and claims depend on it.
+The [Credential contract](#credential-contract) defines the fixed Secret key names for password and ClientCertificate claims. `DatabaseClaim` `spec.auth.method` is immutable after create (omitted or absent `spec` means Password). The initial configuration sets the default provider name to `rhai-db`, which remains stable once components and claims depend on it.

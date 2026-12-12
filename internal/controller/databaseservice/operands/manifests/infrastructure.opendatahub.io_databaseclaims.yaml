@@ -26,7 +26,12 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: DatabaseClaim is the Schema for the databaseclaims API.
+        description: |-
+          DatabaseClaim is the Schema for the databaseclaims API.
+
+          Auth compares effective values so omitted or absent spec equals Password:
+          a claim cannot switch between Password and ClientCertificate after create,
+          including by removing the entire optional spec.
         properties:
           apiVersion:
             description: |-
@@ -52,7 +57,8 @@ spec:
               Field-level self == oldSelf rules do not run when an optional field is
               removed or when it is first added; these Spec-level presence rules close
               both gaps so a field cannot be cleared or introduced after create (same
-              pattern as SchemaClaimSpec).
+              pattern as SchemaClaimSpec). Auth.method immutability lives on DatabaseClaim
+              so it still runs when the optional spec is removed.
             properties:
               access:
                 default: ReadWrite
@@ -65,6 +71,23 @@ spec:
                 x-kubernetes-validations:
                 - message: access is immutable once set
                   rule: self == oldSelf
+              auth:
+                description: |-
+                  Auth selects how the claim credentials authenticate to PostgreSQL.
+                  Omitted auth (or method Password) keeps the password credential contract.
+                  ClientCertificate is an explicit opt-in. The effective method is immutable
+                  after create so a claim cannot switch authentication modes.
+                properties:
+                  method:
+                    default: Password
+                    description: |-
+                      Method selects the authentication mode. Password is the default.
+                      ClientCertificate is an explicit opt-in.
+                    enum:
+                    - Password
+                    - ClientCertificate
+                    type: string
+                type: object
               database:
                 description: |-
                   Database selects the target database for the claim. When omitted, the
@@ -333,6 +356,11 @@ spec:
                 x-kubernetes-list-type: map
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: auth.method is immutable once the claim is created
+          rule: '(has(self.spec) && has(self.spec.auth) && has(self.spec.auth.method)
+            ? self.spec.auth.method : ''Password'') == (has(oldSelf.spec) && has(oldSelf.spec.auth)
+            && has(oldSelf.spec.auth.method) ? oldSelf.spec.auth.method : ''Password'')'
     served: true
     storage: true
     subresources:
