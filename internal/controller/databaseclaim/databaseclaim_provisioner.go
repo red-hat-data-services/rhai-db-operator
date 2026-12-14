@@ -21,6 +21,8 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
@@ -33,12 +35,13 @@ import (
 
 // DatabaseProvisioner provisions database-scoped credentials for a DatabaseClaim.
 type DatabaseProvisioner struct {
-	Client         client.Client
-	Claim          *infraApi.DatabaseClaim
-	Provider       *infraApi.DatabaseProvider
-	Postgres       postgres.Client
-	ProviderConfig postgres.Config
-	ClientFactory  postgres.ClientFactory
+	Client            client.Client
+	Claim             *infraApi.DatabaseClaim
+	Provider          *infraApi.DatabaseProvider
+	Postgres          postgres.Client
+	ProviderConfig    postgres.Config
+	ClientFactory     postgres.ClientFactory
+	OperatorNamespace string
 }
 
 func (p DatabaseProvisioner) Database() string {
@@ -86,7 +89,7 @@ func (p DatabaseProvisioner) Ensure(ctx context.Context) (*corev1.Secret, error)
 	if err := p.Client.Get(ctx, client.ObjectKeyFromObject(secret), secret); client.IgnoreNotFound(err) != nil {
 		return nil, fmt.Errorf("checking credentials Secret existence: %w", err)
 	}
-	role := dbcontroller.RoleNameFor(p.Claim.Namespace, p.Claim.Name)
+	role := dbcontroller.RoleNameForDatabaseClaim(p.Claim)
 	if err := dbcontroller.RejectForeignCredentialsSecret(secret, p.Claim.UID, role); err != nil {
 		return nil, err
 	}
@@ -107,31 +110,101 @@ func (p DatabaseProvisioner) Ensure(ctx context.Context) (*corev1.Secret, error)
 		}
 	}
 
-	roleExists, err := postgres.RoleExists(ctx, p.Postgres, role)
-	if err != nil {
-		return nil, dbcontroller.WrapQuickRetry("checking role existence", err)
-	}
-
 	secretExists := secret.ResourceVersion != ""
 	access := p.Claim.Spec.Access
 	if access == "" {
 		access = infraApi.AccessModeReadWrite
 	}
 
+	certMode := dbcontroller.EffectiveAuthMethod(p.Claim) == infraApi.DatabaseClaimAuthClientCertificate
+	var issuer dbcontroller.ClientCertificateIssuer
+	if certMode {
+		// Resolve the issuer before RoleExists so a claim that cannot issue
+		// yet does not spend a PostgreSQL round trip on every requeue.
+		var err error
+		issuer, err = p.prepareClientCertificateIssuer(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	roleExists, err := postgres.RoleExists(ctx, p.Postgres, role)
+	if err != nil {
+		return nil, dbcontroller.WrapQuickRetry("checking role existence", err)
+	}
+	if certMode {
+		if err := p.ensureCertLoginRole(ctx, role, roleExists); err != nil {
+			return nil, err
+		}
+	} else if err := p.ensurePasswordCredentials(ctx, secret, role, database, roleExists, secretExists); err != nil {
+		return nil, err
+	}
+
+	switch ok, err := postgres.HasDatabasePrivileges(ctx, p.Postgres, database, role, access); {
+	case err != nil:
+		return nil, dbcontroller.WrapQuickRetry("checking database privileges", err)
+	case !ok:
+		if err := postgres.GrantDatabasePrivileges(ctx, p.Postgres, database, role, access); err != nil {
+			return nil, dbcontroller.WrapQuickRetry("granting database privileges", err)
+		}
+	}
+	if certMode {
+		if err := p.publishClientCertificateCredentials(ctx, secret, issuer, role, database); err != nil {
+			return nil, err
+		}
+	}
+	secret.SetGroupVersionKind(gvk.Secret)
+
+	return secret, nil
+}
+
+func (p DatabaseProvisioner) prepareClientCertificateIssuer(ctx context.Context) (dbcontroller.ClientCertificateIssuer, error) {
+	issuer, err := dbcontroller.ResolveClientCertificateIssuer(p.Provider, p.OperatorNamespace)
+	if err != nil {
+		return dbcontroller.ClientCertificateIssuer{}, err
+	}
+	if err := dbcontroller.RequireClientCertificateServerTrust(p.Provider.Name, p.ProviderConfig); err != nil {
+		return dbcontroller.ClientCertificateIssuer{}, err
+	}
+	if err := dbcontroller.GetClientCertificateIssuer(ctx, p.Client, issuer); err != nil {
+		return dbcontroller.ClientCertificateIssuer{}, err
+	}
+	return issuer, nil
+}
+
+func (p DatabaseProvisioner) ensureCertLoginRole(ctx context.Context, role string, roleExists bool) error {
+	if roleExists {
+		return nil
+	}
+	if err := postgres.EnsureCertLoginRole(ctx, p.Postgres, role); err != nil {
+		return dbcontroller.WrapQuickRetry("creating cert login role", err)
+	}
+	if err := postgres.ClearRolePassword(ctx, p.Postgres, role); err != nil {
+		return dbcontroller.WrapQuickRetry("clearing cert login password", err)
+	}
+	return nil
+}
+
+func (p DatabaseProvisioner) ensurePasswordCredentials(
+	ctx context.Context,
+	secret *corev1.Secret,
+	role, database string,
+	roleExists, secretExists bool,
+) error {
 	switch {
 	case !roleExists:
 		pw, err := postgres.GeneratePassword(24)
 		if err != nil {
-			return nil, fmt.Errorf("generating password: %w", err)
+			return fmt.Errorf("generating password: %w", err)
 		}
 		if err := postgres.EnsureRole(ctx, p.Postgres, role, pw); err != nil {
-			return nil, dbcontroller.WrapQuickRetry("creating role", err)
+			return dbcontroller.WrapQuickRetry("creating role", err)
 		}
 		// EnsureRole is create-only: a concurrent create that loses on
 		// DuplicateObject leaves the winner's password on the role. Force the
 		// role to this reconcile's password so the Secret cannot diverge.
 		if err := postgres.SetRolePassword(ctx, p.Postgres, role, pw); err != nil {
-			return nil, dbcontroller.WrapQuickRetry("setting role password", err)
+			return dbcontroller.WrapQuickRetry("setting role password", err)
 		}
 		dbcontroller.ApplyClaimCredentials(secret, p.ProviderConfig, role, pw, database, p.Claim.UID)
 
@@ -139,10 +212,10 @@ func (p DatabaseProvisioner) Ensure(ctx context.Context) (*corev1.Secret, error)
 		// Secret lost while role remains: rotate so Secret and role stay in sync.
 		pw, err := postgres.GeneratePassword(24)
 		if err != nil {
-			return nil, fmt.Errorf("generating password: %w", err)
+			return fmt.Errorf("generating password: %w", err)
 		}
 		if err := postgres.SetRolePassword(ctx, p.Postgres, role, pw); err != nil {
-			return nil, dbcontroller.WrapQuickRetry("rotating role password", err)
+			return dbcontroller.WrapQuickRetry("rotating role password", err)
 		}
 		dbcontroller.ApplyClaimCredentials(secret, p.ProviderConfig, role, pw, database, p.Claim.UID)
 
@@ -163,25 +236,76 @@ func (p DatabaseProvisioner) Ensure(ctx context.Context) (*corev1.Secret, error)
 			!dbcontroller.CredentialStampMatches(secret, p.Claim.UID, role)) {
 			pw, genErr := postgres.GeneratePassword(24)
 			if genErr != nil {
-				return nil, fmt.Errorf("generating password: %w", genErr)
+				return fmt.Errorf("generating password: %w", genErr)
 			}
 			if err := postgres.SetRolePassword(ctx, p.Postgres, role, pw); err != nil {
-				return nil, dbcontroller.WrapQuickRetry("rotating role password", err)
+				return dbcontroller.WrapQuickRetry("rotating role password", err)
 			}
 			existingPassword = pw
 		}
 		dbcontroller.ApplyClaimCredentials(secret, p.ProviderConfig, role, existingPassword, database, p.Claim.UID)
 	}
+	return nil
+}
 
-	switch ok, err := postgres.HasDatabasePrivileges(ctx, p.Postgres, database, role, access); {
-	case err != nil:
-		return nil, dbcontroller.WrapQuickRetry("checking database privileges", err)
-	case !ok:
-		if err := postgres.GrantDatabasePrivileges(ctx, p.Postgres, database, role, access); err != nil {
-			return nil, dbcontroller.WrapQuickRetry("granting database privileges", err)
-		}
+func (p DatabaseProvisioner) publishClientCertificateCredentials(
+	ctx context.Context,
+	secret *corev1.Secret,
+	issuer dbcontroller.ClientCertificateIssuer,
+	role, database string,
+) error {
+	certPEM, keyPEM, err := p.issuanceTLSPair(ctx, issuer)
+	if err == nil {
+		err = dbcontroller.ValidateClientCertificatePair(certPEM, keyPEM, role)
 	}
-	secret.SetGroupVersionKind(gvk.Secret)
+	if err != nil {
+		if !clientCertificateSecretUsable(secret, p.Claim.UID, role) {
+			return err
+		}
+		// Keep the usable pair, but rewrite connection fields so host/port/CA
+		// and sslmode cannot drift while issuance is temporarily unavailable.
+		certPEM = secret.Data[postgres.SecretKeyTLSCert]
+		keyPEM = secret.Data[postgres.SecretKeyTLSKey]
+	}
+	return dbcontroller.ApplyClientCertificateCredentials(secret, p.ProviderConfig, role, certPEM, keyPEM, database, p.Claim.UID)
+}
 
-	return secret, nil
+func (p DatabaseProvisioner) issuanceTLSPair(
+	ctx context.Context,
+	issuer dbcontroller.ClientCertificateIssuer,
+) ([]byte, []byte, error) {
+	issuance := &corev1.Secret{}
+	key := client.ObjectKey{
+		Namespace: issuer.Namespace,
+		Name:      dbcontroller.ClientCertificateName(p.Claim.UID),
+	}
+	if err := p.Client.Get(ctx, key, issuance); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, p.certificateNotReady(ctx, issuer)
+		}
+		return nil, nil, fmt.Errorf("getting issuance Secret %s: %w", key, err)
+	}
+	certPEM := issuance.Data[postgres.SecretKeyTLSCert]
+	keyPEM := issuance.Data[postgres.SecretKeyTLSKey]
+	if len(certPEM) == 0 || len(keyPEM) == 0 {
+		return nil, nil, p.certificateNotReady(ctx, issuer)
+	}
+	return certPEM, keyPEM, nil
+}
+
+func (p DatabaseProvisioner) certificateNotReady(ctx context.Context, issuer dbcontroller.ClientCertificateIssuer) error {
+	return claimerrors.CertificateNotReady{
+		Detail: dbcontroller.ClientCertificateIssuanceBlocker(ctx, p.Client, issuer, dbcontroller.ClientCertificateName(p.Claim.UID)),
+	}
+}
+
+func clientCertificateSecretUsable(secret *corev1.Secret, claimUID types.UID, role string) bool {
+	if secret == nil || secret.ResourceVersion == "" {
+		return false
+	}
+	cert, key := secret.Data[postgres.SecretKeyTLSCert], secret.Data[postgres.SecretKeyTLSKey]
+	if dbcontroller.ValidateClientCertificatePair(cert, key, role) != nil {
+		return false
+	}
+	return dbcontroller.CredentialStampMatches(secret, claimUID, role)
 }

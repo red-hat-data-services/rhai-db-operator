@@ -44,6 +44,13 @@ const (
 	// SecretKeyCA holds PEM-encoded CA data used to verify the server
 	// certificate when sslmode is verify-ca or verify-full.
 	SecretKeyCA = "ca.crt"
+	// SecretKeyTLSCert and SecretKeyTLSKey hold the client certificate and
+	// private key for ClientCertificate DatabaseClaims. They use the
+	// Kubernetes TLS Secret key names so consumers can mount them as files;
+	// like ca.crt they are not envFrom-safe. They are never the server
+	// certificate: ca.crt remains server trust.
+	SecretKeyTLSCert = "tls.crt"
+	SecretKeyTLSKey  = "tls.key"
 	// SecretKeySSLMode holds the libpq sslmode value (e.g. "disable", "require",
 	// "verify-full"). Optional in the Secret; when absent, callers apply their own
 	// default ("disable" for Internal, "require" for External).

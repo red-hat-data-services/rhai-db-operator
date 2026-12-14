@@ -51,12 +51,38 @@ type DatabaseConnectionStatus struct {
 	Database  string                      `json:"database,omitempty"`
 }
 
+// DatabaseClaimAuthMethod selects how a DatabaseClaim's credentials
+// authenticate to PostgreSQL.
+type DatabaseClaimAuthMethod string
+
+const (
+	// DatabaseClaimAuthPassword publishes a password in the claim Secret
+	// (the default when auth is omitted).
+	DatabaseClaimAuthPassword DatabaseClaimAuthMethod = "Password"
+
+	// DatabaseClaimAuthClientCertificate publishes a client certificate and
+	// private key in the claim Secret instead of a password.
+	DatabaseClaimAuthClientCertificate DatabaseClaimAuthMethod = "ClientCertificate"
+)
+
+// DatabaseClaimAuthSpec configures authentication for a DatabaseClaim's
+// credentials Secret. Omitted auth keeps the password credential contract.
+type DatabaseClaimAuthSpec struct {
+	// Method selects the authentication mode. Password is the default.
+	// ClientCertificate is an explicit opt-in.
+	// +optional
+	// +kubebuilder:validation:Enum=Password;ClientCertificate
+	// +kubebuilder:default=Password
+	Method DatabaseClaimAuthMethod `json:"method,omitempty"`
+}
+
 // DatabaseClaimSpec defines the desired state of DatabaseClaim.
 //
 // Field-level self == oldSelf rules do not run when an optional field is
 // removed or when it is first added; these Spec-level presence rules close
 // both gaps so a field cannot be cleared or introduced after create (same
-// pattern as SchemaClaimSpec).
+// pattern as SchemaClaimSpec). Auth.method immutability lives on DatabaseClaim
+// so it still runs when the optional spec is removed.
 //
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.secretName) == has(self.secretName)",message="secretName cannot be added or removed after claim creation"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.database) == has(self.database)",message="database cannot be added or removed after claim creation"
@@ -95,6 +121,13 @@ type DatabaseClaimSpec struct {
 	// +kubebuilder:default=ReadWrite
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="access is immutable once set"
 	Access AccessMode `json:"access,omitempty"`
+
+	// Auth selects how the claim credentials authenticate to PostgreSQL.
+	// Omitted auth (or method Password) keeps the password credential contract.
+	// ClientCertificate is an explicit opt-in. The effective method is immutable
+	// after create so a claim cannot switch authentication modes.
+	// +optional
+	Auth *DatabaseClaimAuthSpec `json:"auth,omitempty"`
 
 	// Extensions lists PostgreSQL extensions this claim requires in its target
 	// database. Day-one allow-list is vector only. Immutable once set.
@@ -152,13 +185,19 @@ type DatabaseClaimStatus struct {
 // +kubebuilder:resource:scope=Namespaced
 // +kubebuilder:printcolumn:name="Database",type=string,JSONPath=`.status.database`,description="Database"
 // +kubebuilder:printcolumn:name="Provisioned",type=string,JSONPath=`.status.conditions[?(@.type=="Provisioned")].status`,description="Provisioned"
+// +kubebuilder:validation:XValidation:rule="(has(self.spec) && has(self.spec.auth) && has(self.spec.auth.method) ? self.spec.auth.method : 'Password') == (has(oldSelf.spec) && has(oldSelf.spec.auth) && has(oldSelf.spec.auth.method) ? oldSelf.spec.auth.method : 'Password')",message="auth.method is immutable once the claim is created"
 
 // DatabaseClaim is the Schema for the databaseclaims API.
+//
+// Auth compares effective values so omitted or absent spec equals Password:
+// a claim cannot switch between Password and ClientCertificate after create,
+// including by removing the entire optional spec.
 type DatabaseClaim struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   DatabaseClaimSpec   `json:"spec,omitempty"`
+	Spec DatabaseClaimSpec `json:"spec,omitempty"`
+
 	Status DatabaseClaimStatus `json:"status,omitempty"`
 }
 

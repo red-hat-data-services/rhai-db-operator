@@ -20,6 +20,8 @@ import (
 	"crypto/sha256"
 	"fmt"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
 )
 
@@ -109,8 +111,23 @@ func InternalTLSIssuerName(providerName string) string {
 	return providerName + "-tls"
 }
 
+// InternalClientCAIssuerName is the cert-manager Issuer that signs
+// ClientCertificate DatabaseClaim leaves for an Internal provider.
+func InternalClientCAIssuerName(providerName string) string {
+	return providerName + "-client-ca"
+}
+
 func InternalTLSCertificateName(providerName string) string {
 	return providerName + "-tls"
+}
+
+// ClientCertificateName is the cert-manager Certificate and issuance Secret
+// name for a ClientCertificate DatabaseClaim. It is UID-stable and DNS-1123.
+func ClientCertificateName(uid types.UID) string {
+	if uid == "" {
+		return ""
+	}
+	return "cc-" + string(uid)
 }
 
 func InternalTLSSecretName(providerName string) string {
