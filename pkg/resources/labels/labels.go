@@ -28,4 +28,11 @@ const (
 
 	// ManagedByValue is the value paired with ManagedBy.
 	ManagedByValue = "true"
+
+	// ClaimNamespace, ClaimName, and ClaimUID identify the DatabaseClaim that
+	// requested an issuance Certificate. The Certificate (and cert-manager
+	// Secret) live outside the claim namespace, so they cannot use ownerRef.
+	ClaimNamespace = "db.infrastructure.opendatahub.io/claim-namespace"
+	ClaimName      = "db.infrastructure.opendatahub.io/claim-name"
+	ClaimUID       = "db.infrastructure.opendatahub.io/claim-uid"
 )

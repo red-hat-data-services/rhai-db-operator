@@ -108,6 +108,55 @@ func TestDDL_EnsureDropRole(t *testing.T) {
 	g.Expect(err).To(HaveOccurred())
 }
 
+func TestDDL_EnsureCertLoginRole(t *testing.T) {
+	g := NewWithT(t)
+	cfg := startPostgres(t)
+	ctx := t.Context()
+	pool := openPool(t, cfg)
+	role := "cert_login_role"
+
+	g.Expect(postgres.EnsureCertLoginRole(ctx, pool, role)).To(Succeed())
+	g.Expect(postgres.EnsureCertLoginRole(ctx, pool, role)).To(Succeed())
+	t.Cleanup(func() { _ = postgres.DropRole(ctx, pool, role) })
+
+	exists, err := postgres.RoleExists(ctx, pool, role)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(exists).To(BeTrue())
+
+	guess, err := postgres.GeneratePassword(24)
+	g.Expect(err).NotTo(HaveOccurred())
+	// Password authentication must fail: the role has no password.
+	denied := openPool(t, postgres.Config{
+		Host: cfg.Host, Port: cfg.Port,
+		User: role, Password: guess, DBName: cfg.DBName,
+	})
+	g.Expect(denied.Ping(ctx)).To(HaveOccurred())
+}
+
+func TestDDL_ClearRolePassword(t *testing.T) {
+	g := NewWithT(t)
+	cfg := startPostgres(t)
+	ctx := t.Context()
+	pool := openPool(t, cfg)
+	role := "clear_password_role"
+	pw, err := postgres.GeneratePassword(24)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	g.Expect(postgres.EnsureRole(ctx, pool, role, pw)).To(Succeed())
+	t.Cleanup(func() { _ = postgres.DropRole(ctx, pool, role) })
+	g.Expect(openPool(t, postgres.Config{
+		Host: cfg.Host, Port: cfg.Port,
+		User: role, Password: pw, DBName: cfg.DBName,
+	}).Ping(ctx)).To(Succeed())
+
+	g.Expect(postgres.ClearRolePassword(ctx, pool, role)).To(Succeed())
+
+	g.Expect(openPool(t, postgres.Config{
+		Host: cfg.Host, Port: cfg.Port,
+		User: role, Password: pw, DBName: cfg.DBName,
+	}).Ping(ctx)).To(HaveOccurred())
+}
+
 // TestDDL_ClaimCleanupDropsRoleWithOwnedObjects exercises the DatabaseClaim
 // cleanup sequence: a ReadWrite role that created objects cannot be dropped
 // until ownership is cleared, and after cleanup the role cannot log in.

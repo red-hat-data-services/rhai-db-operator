@@ -48,6 +48,17 @@ const (
 
 var nonIdentRe = regexp.MustCompile(`[^a-z0-9_]`)
 
+// EffectiveAuthMethod returns the authentication mode a DatabaseClaim uses.
+// Omitted auth, or an empty method, equals Password so existing claims keep
+// the password credential contract. Mirrors the CRD CEL rule that compares
+// effective auth values for immutability.
+func EffectiveAuthMethod(claim *infraApi.DatabaseClaim) infraApi.DatabaseClaimAuthMethod {
+	if claim == nil || claim.Spec.Auth == nil || claim.Spec.Auth.Method == "" {
+		return infraApi.DatabaseClaimAuthPassword
+	}
+	return claim.Spec.Auth.Method
+}
+
 // RoleNameFor derives a deterministic, PostgreSQL-safe role name for a
 // DatabaseClaim from namespace and name. A short hash of the unsanitized
 // identity is always appended so distinct claim names that sanitize to the
@@ -57,6 +68,31 @@ var nonIdentRe = regexp.MustCompile(`[^a-z0-9_]`)
 // role when namespace and name match.
 func RoleNameFor(namespace, name string) string {
 	return roleNameFromRaw(fmt.Sprintf("%s_%s", namespace, name))
+}
+
+// RoleNameForClientCertificate derives the PostgreSQL login for a
+// ClientCertificate DatabaseClaim from its UID. Hyphens become underscores
+// so the name is a valid unquoted identifier and a cert-manager commonName
+// (both ≤ 63). The c_ prefix keeps it distinct from RoleNameFor, which
+// always appends a hash of namespace and name.
+func RoleNameForClientCertificate(uid types.UID) string {
+	if uid == "" {
+		return ""
+	}
+	return "c_" + strings.ReplaceAll(string(uid), "-", "_")
+}
+
+// RoleNameForDatabaseClaim returns the PostgreSQL role this DatabaseClaim
+// owns: UID-derived for ClientCertificate, otherwise RoleNameFor. Cleanup
+// and provisioning must use this so they target the same login.
+func RoleNameForDatabaseClaim(claim *infraApi.DatabaseClaim) string {
+	if claim == nil {
+		return ""
+	}
+	if EffectiveAuthMethod(claim) == infraApi.DatabaseClaimAuthClientCertificate {
+		return RoleNameForClientCertificate(claim.UID)
+	}
+	return RoleNameFor(claim.Namespace, claim.Name)
 }
 
 // RoleNameForSchemaClaim derives a PostgreSQL role name for a SchemaClaim.

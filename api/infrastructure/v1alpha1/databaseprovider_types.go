@@ -55,6 +55,28 @@ const (
 	ProviderTypeInternal ProviderType = "Internal"
 )
 
+// ExternalProviderClientAuthSpec opts an External provider into serving
+// DatabaseClaims that request ClientCertificate authentication. The
+// administrator configures PostgreSQL client trust and login rules on the
+// endpoint; the operator uses IssuerRef when requesting claim certificates.
+//
+// IssuerRef must be a namespaced cert-manager Issuer in the operator
+// namespace. ClusterIssuer is rejected: a shared CA would let another
+// namespace request a cert for a claim login PostgreSQL already trusts.
+// Group must be omitted or cert-manager.io; other groups fall outside
+// the operator's shipped RBAC.
+// +kubebuilder:validation:XValidation:rule="!has(self.issuerRef.kind) || self.issuerRef.kind == 'Issuer'",message="external clientAuth issuerRef.kind must be Issuer"
+// +kubebuilder:validation:XValidation:rule="!has(self.issuerRef.group) || self.issuerRef.group == 'cert-manager.io'",message="external clientAuth issuerRef.group must be cert-manager.io"
+type ExternalProviderClientAuthSpec struct {
+	// IssuerRef names the cert-manager Issuer in the operator namespace that
+	// issues claim client certificates. Kind defaults to Issuer; ClusterIssuer
+	// is not allowed. Group defaults to cert-manager.io; other groups are
+	// rejected. PostgreSQL must trust a client CA whose signing key is
+	// exclusive to this Issuer.
+	// +kubebuilder:validation:Required
+	IssuerRef CertManagerIssuerRef `json:"issuerRef"`
+}
+
 // ExternalProviderSpec points at an admin-managed PostgreSQL instance this
 // service checks for connectivity but does not manage.
 type ExternalProviderSpec struct {
@@ -71,7 +93,20 @@ type ExternalProviderSpec struct {
 	// +listType=atomic
 	// +kubebuilder:validation:items:Enum=CreateDatabase;CreateSchema
 	Capabilities []ExternalCapability `json:"capabilities,omitempty"`
+
+	// ClientAuth opts this provider into ClientCertificate DatabaseClaims.
+	// When set, IssuerRef must name a namespaced Issuer in the operator
+	// namespace that the PostgreSQL endpoint trusts for client login.
+	// Presence of this block is the opt-in; omit it to keep password-only claims.
+	// +optional
+	ClientAuth *ExternalProviderClientAuthSpec `json:"clientAuth,omitempty"`
 }
+
+// InternalProviderClientAuthSpec opts an Internal provider into serving
+// DatabaseClaims that request ClientCertificate authentication. Presence of
+// this block enables the opt-in; an empty object is valid. Issuer creation and
+// PostgreSQL client-trust wiring are separate work.
+type InternalProviderClientAuthSpec struct{}
 
 type CertManagerIssuerRef struct {
 	// Name is the metadata.name of the referenced issuer.
@@ -84,7 +119,8 @@ type CertManagerIssuerRef struct {
 	// +kubebuilder:validation:MaxLength=63
 	Kind string `json:"kind,omitempty"`
 
-	// Group defaults to cert-manager.io when omitted.
+	// Group defaults to cert-manager.io when omitted. External clientAuth
+	// rejects any other value at admission and in the issuer resolver.
 	// +optional
 	// +kubebuilder:validation:MaxLength=63
 	Group string `json:"group,omitempty"`
@@ -173,6 +209,13 @@ type InternalProviderSpec struct {
 	// field opts into TLS; an empty object uses controller defaults.
 	// +optional
 	TLS *InternalProviderTLSSpec `json:"tls,omitempty"`
+
+	// ClientAuth opts this provider into ClientCertificate DatabaseClaims.
+	// Presence of this block enables the opt-in; an empty object is valid.
+	// Requires server TLS. Issuer and PostgreSQL client-trust wiring are
+	// separate work.
+	// +optional
+	ClientAuth *InternalProviderClientAuthSpec `json:"clientAuth,omitempty"`
 
 	// Extensions lists PostgreSQL extensions to make available inside the
 	// internal instance. Cannot be changed after provider creation.

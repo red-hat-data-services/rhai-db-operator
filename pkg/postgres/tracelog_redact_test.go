@@ -563,3 +563,24 @@ func TestDDL_PasswordStatementsCarryQuerySecrets(t *testing.T) {
 		})
 	}
 }
+
+func TestDDL_CertLoginRoleStatementsHaveNoPassword(t *testing.T) {
+	t.Run("EnsureCertLoginRole", func(t *testing.T) {
+		g := NewWithT(t)
+		cli := &recordingExecClient{}
+		g.Expect(EnsureCertLoginRole(t.Context(), cli, "role'ss")).To(Succeed())
+		g.Expect(cli.statements).To(HaveLen(1))
+		g.Expect(cli.statements[0]).To(ContainSubstring("PASSWORD NULL"))
+		g.Expect(cli.statements[0]).To(ContainSubstring(QuoteIdentifier("role'ss")))
+		g.Expect(querySecretsFrom(cli.contexts[0])).To(BeEmpty())
+	})
+	t.Run("ClearRolePassword", func(t *testing.T) {
+		g := NewWithT(t)
+		cli := &recordingExecClient{}
+		g.Expect(ClearRolePassword(t.Context(), cli, "role'ss")).To(Succeed())
+		g.Expect(cli.statements).To(Equal([]string{
+			fmt.Sprintf(`ALTER ROLE %s WITH PASSWORD NULL`, QuoteIdentifier("role'ss")),
+		}))
+		g.Expect(querySecretsFrom(cli.contexts[0])).To(BeEmpty())
+	})
+}

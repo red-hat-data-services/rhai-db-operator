@@ -22,10 +22,91 @@ import (
 
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller"
 )
+
+func TestEffectiveAuthMethod(t *testing.T) {
+	cases := []struct {
+		name string
+		auth *infraApi.DatabaseClaimAuthSpec
+		want infraApi.DatabaseClaimAuthMethod
+	}{
+		{name: "nil claim auth", auth: nil, want: infraApi.DatabaseClaimAuthPassword},
+		{
+			name: "empty method defaults to Password",
+			auth: &infraApi.DatabaseClaimAuthSpec{},
+			want: infraApi.DatabaseClaimAuthPassword,
+		},
+		{
+			name: "explicit Password",
+			auth: &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthPassword},
+			want: infraApi.DatabaseClaimAuthPassword,
+		},
+		{
+			name: "ClientCertificate",
+			auth: &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate},
+			want: infraApi.DatabaseClaimAuthClientCertificate,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			claim := &infraApi.DatabaseClaim{Spec: infraApi.DatabaseClaimSpec{Auth: tc.auth}}
+			g.Expect(controller.EffectiveAuthMethod(claim)).To(Equal(tc.want))
+		})
+	}
+
+	t.Run("nil claim", func(t *testing.T) {
+		g := NewWithT(t)
+		g.Expect(controller.EffectiveAuthMethod(nil)).To(Equal(infraApi.DatabaseClaimAuthPassword))
+	})
+}
+
+func TestRoleNameForClientCertificate(t *testing.T) {
+	g := NewWithT(t)
+
+	uid := types.UID("550e8400-e29b-41d4-a716-446655440000")
+	role := controller.RoleNameForClientCertificate(uid)
+	g.Expect(role).To(Equal("c_550e8400_e29b_41d4_a716_446655440000"))
+	g.Expect(len(role)).To(BeNumerically("<=", 63))
+	g.Expect(role).To(MatchRegexp(`^[a-z0-9_]+$`))
+	g.Expect(role).To(Equal(controller.RoleNameForClientCertificate(uid)))
+	g.Expect(controller.RoleNameForClientCertificate("")).To(BeEmpty())
+	g.Expect(role).NotTo(Equal(controller.RoleNameFor("ns", "claim")))
+}
+
+func TestRoleNameForDatabaseClaim(t *testing.T) {
+	passwordClaim := &infraApi.DatabaseClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "db", UID: "uid-password"},
+	}
+	certClaim := &infraApi.DatabaseClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "db", UID: "550e8400-e29b-41d4-a716-446655440000"},
+		Spec: infraApi.DatabaseClaimSpec{
+			Auth: &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate},
+		},
+	}
+
+	t.Run("password uses namespace and name", func(t *testing.T) {
+		g := NewWithT(t)
+		g.Expect(controller.RoleNameForDatabaseClaim(passwordClaim)).
+			To(Equal(controller.RoleNameFor("app", "db")))
+	})
+	t.Run("client certificate uses UID", func(t *testing.T) {
+		g := NewWithT(t)
+		g.Expect(controller.RoleNameForDatabaseClaim(certClaim)).
+			To(Equal(controller.RoleNameForClientCertificate(certClaim.UID)))
+		g.Expect(controller.RoleNameForDatabaseClaim(certClaim)).
+			NotTo(Equal(controller.RoleNameFor("app", "db")))
+	})
+	t.Run("nil claim", func(t *testing.T) {
+		g := NewWithT(t)
+		g.Expect(controller.RoleNameForDatabaseClaim(nil)).To(BeEmpty())
+	})
+}
 
 func TestRoleNameFor_CollisionResistant(t *testing.T) {
 	g := NewWithT(t)

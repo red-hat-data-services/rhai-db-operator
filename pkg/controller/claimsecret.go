@@ -18,6 +18,7 @@ package controller
 
 import (
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"strconv"
 
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	fwapi "github.com/opendatahub-io/odh-platform-utilities/framework/api"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller/claimerrors"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/gvk"
 	secretvalue "github.com/opendatahub-io/opendatahub-db-operator/pkg/secret"
@@ -54,6 +56,25 @@ func credentialStamp(claimUID types.UID, role, password string) string {
 	return hex.EncodeToString(digest.Sum(nil))
 }
 
+// clientCertificateStampKind prefixes the cert-mode stamp so hashing
+// (uid, role, cert, key) cannot collide with a password stamp of the
+// same uid and role.
+const clientCertificateStampKind = "client-certificate"
+
+func clientCertificateStamp(claimUID types.UID, role string, cert, key []byte) string {
+	digest := sha256.New()
+	digest.Write([]byte(clientCertificateStampKind))
+	digest.Write([]byte{0})
+	digest.Write([]byte(claimUID))
+	digest.Write([]byte{0})
+	digest.Write([]byte(role))
+	digest.Write([]byte{0})
+	digest.Write(cert)
+	digest.Write([]byte{0})
+	digest.Write(key)
+	return hex.EncodeToString(digest.Sum(nil))
+}
+
 // HasCredentialStamp reports whether the Secret carries a stamp at all. A
 // stamped Secret that fails CredentialStampMatches was tampered with; an
 // unstamped one predates the stamp (migration preserves it once ownership
@@ -63,7 +84,9 @@ func HasCredentialStamp(secret *corev1.Secret) bool {
 }
 
 // CredentialStampMatches reports whether the Secret exists, carries a stamp,
-// and its stored password still hashes to that stamp for this claim and role.
+// and its stored credentials still hash to that stamp for this claim and role.
+// Client-certificate Secrets (tls.crt and tls.key present) are checked against
+// the cert-mode stamp; otherwise the password stamp is used.
 func CredentialStampMatches(secret *corev1.Secret, claimUID types.UID, role string) bool {
 	if secret == nil || secret.ResourceVersion == "" {
 		return false
@@ -71,6 +94,10 @@ func CredentialStampMatches(secret *corev1.Secret, claimUID types.UID, role stri
 	stamp, ok := secret.Annotations[CredentialStampAnnotation]
 	if !ok || stamp == "" {
 		return false
+	}
+	cert, key := secret.Data[postgres.SecretKeyTLSCert], secret.Data[postgres.SecretKeyTLSKey]
+	if len(cert) != 0 && len(key) != 0 {
+		return stamp == clientCertificateStamp(claimUID, role, cert, key)
 	}
 	return stamp == credentialStamp(claimUID, role,
 		secretvalue.FromBytes(secret.Data[postgres.SecretKeyPassword]).Reveal())
@@ -113,6 +140,46 @@ func ApplyClaimCredentials(
 	if cfg.SSLRootCert != "" {
 		secret.Data[postgres.SecretKeyCA] = []byte(cfg.SSLRootCert)
 	}
+}
+
+// ApplyClientCertificateCredentials populates an Opaque postgres Connection
+// Secret for a ClientCertificate DatabaseClaim: discrete connection keys,
+// verify-full, server-trust ca.crt, and the client certificate pair. It never
+// writes password. ca.crt is cfg.SSLRootCert (the CA that verifies the
+// server), not the issuance Secret's CA. A nonempty SSLRootCert that is not
+// parseable is rejected and the Secret is left unchanged.
+func ApplyClientCertificateCredentials(
+	secret *corev1.Secret,
+	cfg postgres.Config,
+	role string,
+	cert, key []byte,
+	database string,
+	claimUID types.UID,
+) error {
+	if cfg.SSLRootCert != "" && !x509.NewCertPool().AppendCertsFromPEM([]byte(cfg.SSLRootCert)) {
+		return claimerrors.ClientCertificateServerTrustInvalid{}
+	}
+	if secret.Annotations == nil {
+		secret.Annotations = map[string]string{}
+	}
+	secret.Annotations[postgres.AnnotationConnectionTypeProtocol] = postgres.ConnectionTypeProtocolPostgres
+	secret.Annotations[CredentialStampAnnotation] = clientCertificateStamp(claimUID, role, cert, key)
+	secret.SetGroupVersionKind(gvk.Secret)
+	secret.Type = corev1.SecretTypeOpaque
+
+	secret.Data = map[string][]byte{
+		postgres.SecretKeyHost:     []byte(cfg.Host),
+		postgres.SecretKeyPort:     []byte(strconv.Itoa(cfg.Port)),
+		postgres.SecretKeyUser:     []byte(role),
+		postgres.SecretKeyDatabase: []byte(database),
+		postgres.SecretKeySSLMode:  []byte(postgres.SSLModeVerifyFull),
+		postgres.SecretKeyTLSCert:  append([]byte(nil), cert...),
+		postgres.SecretKeyTLSKey:   append([]byte(nil), key...),
+	}
+	if cfg.SSLRootCert != "" {
+		secret.Data[postgres.SecretKeyCA] = []byte(cfg.SSLRootCert)
+	}
+	return nil
 }
 
 func ApplySchemaClaimCredentials(
