@@ -100,6 +100,54 @@ result=$(psql -X -qAt -v ON_ERROR_STOP=1 "$connection" -c "$query")
 test "$result" = "$expected"
 `
 
+// certConsumerScript connects with verify-full and a client certificate pair.
+// Cert claim Secrets omit password; libpq must not be given one.
+const certConsumerScript = `
+set -eu
+escape_conninfo() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g"
+}
+connection="host='$(escape_conninfo "$DB_HOST")'"
+connection="$connection port='$(escape_conninfo "$DB_PORT")'"
+connection="$connection user='$(escape_conninfo "$DB_USER")'"
+connection="$connection dbname='$(escape_conninfo "$DB_NAME")'"
+connection="$connection sslmode='verify-full'"
+connection="$connection sslrootcert='/etc/db-trust/ca.crt'"
+connection="$connection sslcert='/etc/db-trust/tls.crt'"
+connection="$connection sslkey='/etc/db-trust/tls.key'"
+query='INSERT INTO public.claim_contract_test VALUES (42);'
+query="$query SELECT current_user, ssl,"
+query="$query (SELECT value FROM public.claim_contract_test WHERE value = 42 LIMIT 1)"
+query="$query FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+result=$(psql -X -qAt -v ON_ERROR_STOP=1 "$connection" -c "$query")
+expected="$(escape_conninfo "$DB_USER")|t|42"
+test "$result" = "$expected"
+`
+
+// certWrongRoleScript uses one claim's certificate with another claim's user.
+// Both users must be odh_client_certificate members so HBA selects cert and a
+// CN mismatch yields "certificate authentication failed".
+const certWrongRoleScript = `
+set -eu
+escape_conninfo() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g"
+}
+connection="host='$(escape_conninfo "$DB_HOST")'"
+connection="$connection port='$(escape_conninfo "$DB_PORT")'"
+connection="$connection user='$(escape_conninfo "$DB_USER")'"
+connection="$connection dbname='$(escape_conninfo "$DB_NAME")'"
+connection="$connection sslmode='verify-full'"
+connection="$connection sslrootcert='/etc/db-trust/ca.crt'"
+connection="$connection sslcert='/etc/db-trust/tls.crt'"
+connection="$connection sslkey='/etc/db-trust/tls.key'"
+set +e
+err=$(psql -X -qAt -v ON_ERROR_STOP=1 "$connection" -c 'SELECT 1' 2>&1)
+status=$?
+set -e
+test "$status" -ne 0
+printf '%s\n' "$err" | grep -qi 'certificate authentication failed'
+`
+
 func envOrDefault(name, fallback string) string {
 	if value := os.Getenv(name); value != "" {
 		return value
@@ -118,6 +166,44 @@ func runConsumer(
 ) {
 	t.Helper()
 	runPod(t, ctx, cli, restCfg, consumerPod(namespace, secretName, image, withCA))
+}
+
+func runCertConsumer(
+	t *testing.T,
+	ctx context.Context,
+	cli client.Client,
+	restCfg *rest.Config,
+	namespace, secretName, image string,
+) {
+	t.Helper()
+	runPod(t, ctx, cli, restCfg, certConsumerPod(namespace, secretName, image, certConsumerScript))
+}
+
+// runCertWrongRoleConsumer mounts certSecret's tls pair and connects as
+// userFromSecret's user. Expects certificate authentication failed.
+func runCertWrongRoleConsumer(
+	t *testing.T,
+	ctx context.Context,
+	cli client.Client,
+	restCfg *rest.Config,
+	namespace, certSecret, userFromSecret, image string,
+) {
+	t.Helper()
+	g := NewWithT(t)
+	pod := certConsumerPod(namespace, certSecret, image, certWrongRoleScript)
+	pod.Name = "wrong-role-consumer"
+	userSecret := &corev1.Secret{}
+	g.Expect(cli.Get(ctx, client.ObjectKey{Namespace: namespace, Name: userFromSecret}, userSecret)).To(Succeed())
+	user := string(userSecret.Data["user"])
+	g.Expect(user).NotTo(BeEmpty())
+	for i := range pod.Spec.Containers[0].Env {
+		if pod.Spec.Containers[0].Env[i].Name == "DB_USER" {
+			pod.Spec.Containers[0].Env[i].Value = user
+			pod.Spec.Containers[0].Env[i].ValueFrom = nil
+		}
+	}
+	// Script exits 0 only after confirming certificate authentication failed.
+	runPod(t, ctx, cli, restCfg, pod)
 }
 
 func createAdminContractTable(
@@ -232,6 +318,51 @@ func consumerPod(namespace, secretName, image string, withCA bool) *corev1.Pod {
 		}}}
 	}
 	return pod
+}
+
+func certConsumerPod(namespace, secretName, image, script string) *corev1.Pod {
+	secretField := func(envName, key string) corev1.EnvVar {
+		return corev1.EnvVar{
+			Name: envName,
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: secretName}, Key: key,
+			}},
+		}
+	}
+	keyMode := int32(0o600)
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "cert-connection-consumer", Namespace: namespace},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers: []corev1.Container{{
+				Name:    "consumer",
+				Image:   image,
+				Command: []string{"/bin/sh", "-ec", script},
+				Env: []corev1.EnvVar{
+					secretField("DB_HOST", "host"),
+					secretField("DB_PORT", "port"),
+					secretField("DB_USER", "user"),
+					secretField("DB_NAME", "dbname"),
+				},
+				VolumeMounts: []corev1.VolumeMount{{
+					Name: "trust", MountPath: "/etc/db-trust", ReadOnly: true,
+				}},
+			}},
+			Volumes: []corev1.Volume{{
+				Name: "trust",
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName: secretName,
+						Items: []corev1.KeyToPath{
+							{Key: "ca.crt", Path: "ca.crt"},
+							{Key: "tls.crt", Path: "tls.crt"},
+							{Key: "tls.key", Path: "tls.key", Mode: &keyMode},
+						},
+					},
+				},
+			}},
+		},
+	}
 }
 
 func consumerLogs(ctx context.Context, cfg *rest.Config, namespace, name string) ([]byte, error) {

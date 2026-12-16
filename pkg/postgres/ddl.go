@@ -109,6 +109,33 @@ BEGIN
 END
 $$`
 
+// sqlEnsureClientCertificateGroup creates the NOLOGIN group used by External
+// client-certificate HBA (+odh_client_certificate). Placeholders: 1) role
+// literal for pg_roles, 2) role identifier for CREATE.
+const sqlEnsureClientCertificateGroup = `DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %s) THEN
+    CREATE ROLE %s NOLOGIN;
+  END IF;
+END
+$$`
+
+// Membership is only for pg_hba "+odh_client_certificate". INHERIT FALSE
+// withholds the group's privileges; SET FALSE blocks SET ROLE to the group.
+// PostgreSQL 16 added these GRANT options.
+const sqlGrantClientCertificateGroup = `GRANT %s TO %s WITH INHERIT FALSE, SET FALSE`
+
+// ClientCertificateGroup is the PostgreSQL NOLOGIN role that selects the
+// hostssl ... cert HBA rule for ClientCertificate DatabaseClaim logins.
+// Administrators put +odh_client_certificate in pg_hba.conf; the operator
+// ensures the group exists and grants each cert-mode claim role into it.
+const ClientCertificateGroup = "odh_client_certificate"
+
+// ClientCertificateGroupMinMajor is the oldest PostgreSQL that can grant
+// ClientCertificateGroup membership without INHERIT or SET. Older membership
+// would let every certificate login assume the group.
+const ClientCertificateGroupMinMajor = 16
+
 // CreateSchema creates a schema if it doesn't already exist. Idempotent.
 func CreateSchema(ctx context.Context, cli Client, schema string) error {
 	_, err := cli.Exec(ctx, fmt.Sprintf(sqlCreateSchemaIfNotExists, QuoteIdentifier(schema)))
@@ -259,6 +286,35 @@ func EnsureCertLoginRole(ctx context.Context, cli Client, role string) error {
 // after EnsureRole.
 func ClearRolePassword(ctx context.Context, cli Client, role string) error {
 	_, err := cli.Exec(ctx, fmt.Sprintf(sqlClearRolePassword, QuoteIdentifier(role)))
+	return err
+}
+
+// EnsureClientCertificateGroup creates ClientCertificateGroup as a NOLOGIN
+// role if it does not already exist. Concurrent creates that lose on
+// DuplicateObject are treated as success. Callers must not DROP this group
+// when a claim is deleted; other cert-mode roles may still need it.
+func EnsureClientCertificateGroup(ctx context.Context, cli Client) error {
+	stmt := fmt.Sprintf(sqlEnsureClientCertificateGroup,
+		QuoteLiteral(ClientCertificateGroup),
+		QuoteIdentifier(ClientCertificateGroup),
+	)
+	_, err := cli.Exec(ctx, stmt)
+	if err != nil && IsDuplicateObject(err) {
+		return nil
+	}
+	return err
+}
+
+// GrantClientCertificateGroup adds role to ClientCertificateGroup so a static
+// hostssl ... cert HBA line (+odh_client_certificate) selects certificate
+// authentication. The grant does not let role inherit the group's privileges
+// or SET ROLE to it. Requires PostgreSQL 16 or newer; callers reject older
+// servers before calling. Re-granting updates an existing membership.
+func GrantClientCertificateGroup(ctx context.Context, cli Client, role string) error {
+	_, err := cli.Exec(ctx, fmt.Sprintf(sqlGrantClientCertificateGroup,
+		QuoteIdentifier(ClientCertificateGroup),
+		QuoteIdentifier(role),
+	))
 	return err
 }
 

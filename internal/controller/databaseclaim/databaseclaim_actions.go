@@ -410,6 +410,11 @@ func clientCertificateOutcome(err error) (reason string, apply, terminal bool) {
 	if _, ok := errors.AsType[claimerrors.ClientCertificateNotSupported](err); ok {
 		return dbcontroller.ReasonClientCertificateNotSupported, false, true
 	}
+	if _, ok := errors.AsType[claimerrors.ClientCertificatePostgresVersionUnsupported](err); ok {
+		// Requeue without issuing a certificate. An upgraded server can satisfy
+		// the version floor on a later reconcile; the claim spec does not change.
+		return dbcontroller.ReasonClientCertificatePostgresVersionUnsupported, false, false
+	}
 	if _, ok := errors.AsType[claimerrors.ClientCertificateTLSNotReady](err); ok {
 		return dbcontroller.ReasonClientCertificateTLSNotReady, true, false
 	}

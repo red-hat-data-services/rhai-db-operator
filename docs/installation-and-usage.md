@@ -145,13 +145,10 @@ spec:
 `password` and includes `tls.crt`/`tls.key` with `sslmode=verify-full`.
 
 For an External provider, set `spec.external.clientAuth.issuerRef` to a
-namespaced cert-manager `Issuer` in the operator namespace (`kind` omitted or
-`Issuer`; `ClusterIssuer` is rejected; `group` omitted or `cert-manager.io`).
-Create that Issuer before claims opt in.
-Trust a dedicated client CA whose signing key is used only by that Issuer, and
-restrict `Certificate` and `CertificateRequest` creation in the operator
-namespace to the operator and cluster administrators. A shared ClusterIssuer CA
-would let another namespace mint a cert for a claim's PostgreSQL login.
+namespaced cert-manager `Issuer` in the operator namespace before claims opt in.
+Administrators must also configure PostgreSQL 16 or newer with client-CA trust, group HBA, and
+privileges; see
+[External client-certificate login](external-client-certificates.md).
 
 Internal providers do not accept ClientCertificate claims yet. Those claims stay
 `Provisioned=False` with reason `ClientCertificateNotSupported` until Internal

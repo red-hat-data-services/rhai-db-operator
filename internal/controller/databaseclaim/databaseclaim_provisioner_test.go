@@ -593,8 +593,9 @@ func TestEnsure_ClientCertificatePublishesPair(t *testing.T) {
 	g := NewWithT(t)
 	claim := clientCertClaim()
 	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
-	certPEM, keyPEM := tlsPairForRole(t, role)
-	issuer := clientCAIssuer()
+	caCert, caKey := clientCA(t)
+	certPEM, keyPEM := tlsPairSignedBy(t, role, caCert, caKey)
+	issuer, caSecret := clientCAIssuerWithSecret(t, caCert)
 	issuance := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      dbcontroller.ClientCertificateName(claim.UID),
@@ -611,7 +612,7 @@ func TestEnsure_ClientCertificatePublishesPair(t *testing.T) {
 	}
 
 	secret, err := databaseclaim.DatabaseProvisioner{
-		Client:            fakeClient(t, issuer, issuance),
+		Client:            fakeClient(t, issuer, caSecret, issuance),
 		Claim:             claim,
 		Provider:          internalClientAuthProvider(),
 		Postgres:          pg,
@@ -621,7 +622,8 @@ func TestEnsure_ClientCertificatePublishesPair(t *testing.T) {
 	}.Ensure(context.Background())
 
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(pg.createdRoles).To(Equal([]string{role}))
+	g.Expect(pg.createdRoles).To(Equal([]string{role, postgres.ClientCertificateGroup}))
+	g.Expect(pg.execSQLs).To(ContainElement(clientCertificateGroupGrantSQL(role)))
 	g.Expect(secret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
 	g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
 	g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
@@ -633,13 +635,15 @@ func TestEnsure_ClientCertificateWaitsForIssuanceSecret(t *testing.T) {
 	g := NewWithT(t)
 	claim := clientCertClaim()
 	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
+	caCert, _ := clientCA(t)
+	issuer, caSecret := clientCAIssuerWithSecret(t, caCert)
 	pg := &trackingClient{
 		cfg:       tlsReadyConfig(t),
 		databases: map[string]bool{"analytics": true},
 	}
 
 	_, err := databaseclaim.DatabaseProvisioner{
-		Client:            fakeClient(t, clientCAIssuer()),
+		Client:            fakeClient(t, issuer, caSecret),
 		Claim:             claim,
 		Provider:          internalClientAuthProvider(),
 		Postgres:          pg,
@@ -649,14 +653,16 @@ func TestEnsure_ClientCertificateWaitsForIssuanceSecret(t *testing.T) {
 	}.Ensure(context.Background())
 
 	g.Expect(err).To(MatchError(claimerrors.CertificateNotReady{}))
-	g.Expect(pg.createdRoles).To(Equal([]string{role}))
+	g.Expect(pg.createdRoles).To(Equal([]string{role, postgres.ClientCertificateGroup}))
+	g.Expect(pg.execSQLs).To(ContainElement(clientCertificateGroupGrantSQL(role)))
 }
 
 func TestEnsure_ClientCertificateReportsIssuerBlocker(t *testing.T) {
 	g := NewWithT(t)
 	claim := clientCertClaim()
 	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
-	issuer := clientCAIssuer()
+	caCert, _ := clientCA(t)
+	issuer, caSecret := clientCAIssuerWithSecret(t, caCert)
 	g.Expect(unstructured.SetNestedSlice(issuer.Object, []any{
 		map[string]any{
 			"type":    "Ready",
@@ -671,7 +677,7 @@ func TestEnsure_ClientCertificateReportsIssuerBlocker(t *testing.T) {
 	}
 
 	_, err := databaseclaim.DatabaseProvisioner{
-		Client:            fakeClient(t, issuer),
+		Client:            fakeClient(t, issuer, caSecret),
 		Claim:             claim,
 		Provider:          internalClientAuthProvider(),
 		Postgres:          pg,
@@ -684,14 +690,17 @@ func TestEnsure_ClientCertificateReportsIssuerBlocker(t *testing.T) {
 		Detail: "Issuer DoesNotExist; inspect Issuer opendatahub-db/rhai-db-client-ca",
 	}))
 	g.Expect(err.Error()).NotTo(ContainSubstring("not found"))
-	g.Expect(pg.createdRoles).To(Equal([]string{role}))
+	g.Expect(pg.createdRoles).To(Equal([]string{role, postgres.ClientCertificateGroup}))
+	g.Expect(pg.execSQLs).To(ContainElement(clientCertificateGroupGrantSQL(role)))
 }
 
 func TestEnsure_ClientCertificateKeepsPreviousPair(t *testing.T) {
 	g := NewWithT(t)
 	claim := clientCertClaim()
 	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
-	certPEM, keyPEM := tlsPairForRole(t, role)
+	caCert, caKey := clientCA(t)
+	certPEM, keyPEM := tlsPairSignedBy(t, role, caCert, caKey)
+	issuer, caSecret := clientCAIssuerWithSecret(t, caCert)
 	existing := credentialsSecretOwnedBy(t, claim.Name, claim.Namespace, claim)
 	oldCfg := tlsReadyConfig(t)
 	oldCfg.Host = "old-host.example"
@@ -708,7 +717,7 @@ func TestEnsure_ClientCertificateKeepsPreviousPair(t *testing.T) {
 	newCfg.Host = "new-host.example"
 
 	secret, err := databaseclaim.DatabaseProvisioner{
-		Client:            fakeClient(t, existing, clientCAIssuer()),
+		Client:            fakeClient(t, existing, issuer, caSecret),
 		Claim:             claim,
 		Provider:          internalClientAuthProvider(),
 		Postgres:          pg,
@@ -718,13 +727,115 @@ func TestEnsure_ClientCertificateKeepsPreviousPair(t *testing.T) {
 	}.Ensure(context.Background())
 
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(pg.createdRoles).To(BeEmpty())
+	// Login already exists: no CREATE LOGIN, but the group and GRANT still run.
+	g.Expect(pg.createdRoles).To(Equal([]string{postgres.ClientCertificateGroup}))
+	g.Expect(pg.execSQLs).To(ContainElement(clientCertificateGroupGrantSQL(role)))
 	g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
 	g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
 	g.Expect(string(secret.Data[postgres.SecretKeyHost])).To(Equal("new-host.example"))
 	g.Expect(string(secret.Data[postgres.SecretKeyCA])).To(Equal(newCfg.SSLRootCert))
 	g.Expect(string(secret.Data[postgres.SecretKeySSLMode])).To(Equal(postgres.SSLModeVerifyFull))
 	g.Expect(secret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
+}
+
+func TestEnsure_ClientCertificateRejectsPairFromPreviousIssuer(t *testing.T) {
+	g := NewWithT(t)
+	claim := clientCertClaim()
+	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
+
+	oldCA, oldKey := clientCA(t)
+	oldCert, oldKeyPEM := tlsPairSignedBy(t, role, oldCA, oldKey)
+	newCA, _ := clientCA(t)
+	issuer, caSecret := clientCAIssuerWithSecret(t, newCA)
+
+	issuance := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      dbcontroller.ClientCertificateName(claim.UID),
+			Namespace: "opendatahub-db",
+		},
+		Data: map[string][]byte{
+			postgres.SecretKeyTLSCert: oldCert,
+			postgres.SecretKeyTLSKey:  oldKeyPEM,
+		},
+	}
+	existing := credentialsSecretOwnedBy(t, claim.Name, claim.Namespace, claim)
+	g.Expect(dbcontroller.ApplyClientCertificateCredentials(
+		existing, tlsReadyConfig(t), role, oldCert, oldKeyPEM, "analytics", claim.UID)).To(Succeed())
+
+	pg := &trackingClient{
+		cfg:       tlsReadyConfig(t),
+		databases: map[string]bool{"analytics": true},
+		roles:     map[string]bool{role: true},
+	}
+
+	_, err := databaseclaim.DatabaseProvisioner{
+		Client:            fakeClient(t, existing, issuer, caSecret, issuance),
+		Claim:             claim,
+		Provider:          internalClientAuthProvider(),
+		Postgres:          pg,
+		ProviderConfig:    tlsReadyConfig(t),
+		ClientFactory:     testDBClientFactory(pg),
+		OperatorNamespace: "odh-db-operator-system",
+	}.Ensure(context.Background())
+
+	g.Expect(err).To(MatchError(claimerrors.CertificateInvalid{
+		Detail: "leaf certificate is not signed by the current issuer CA",
+	}))
+}
+
+func TestEnsure_PasswordDoesNotGrantClientCertificateGroup(t *testing.T) {
+	g := NewWithT(t)
+	claim := sampleClaim("analytics")
+	claim.UID = "550e8400-e29b-41d4-a716-446655440000"
+	pg := &trackingClient{
+		cfg:              providerConfig(),
+		databases:        map[string]bool{"analytics": true},
+		serverVersionNum: 150004,
+	}
+
+	_, err := databaseclaim.DatabaseProvisioner{
+		Client:            fakeClient(t),
+		Claim:             claim,
+		Provider:          internalProvider(),
+		Postgres:          pg,
+		ProviderConfig:    providerConfig(),
+		ClientFactory:     testDBClientFactory(pg),
+		OperatorNamespace: "odh-db-operator-system",
+	}.Ensure(context.Background())
+
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(pg.createdRoles).NotTo(ContainElement(postgres.ClientCertificateGroup))
+	g.Expect(pg.execSQLs).NotTo(ContainElement(ContainSubstring(
+		postgres.QuoteIdentifier(postgres.ClientCertificateGroup))))
+}
+
+func TestEnsure_ClientCertificateRejectsPostgreSQLBefore16(t *testing.T) {
+	g := NewWithT(t)
+	claim := clientCertClaim()
+	caCert, _ := clientCA(t)
+	issuer, caSecret := clientCAIssuerWithSecret(t, caCert)
+	pg := &trackingClient{
+		cfg:              tlsReadyConfig(t),
+		databases:        map[string]bool{"analytics": true},
+		serverVersionNum: 150004,
+	}
+
+	_, err := databaseclaim.DatabaseProvisioner{
+		Client:            fakeClient(t, issuer, caSecret),
+		Claim:             claim,
+		Provider:          internalClientAuthProvider(),
+		Postgres:          pg,
+		ProviderConfig:    tlsReadyConfig(t),
+		ClientFactory:     testDBClientFactory(pg),
+		OperatorNamespace: "odh-db-operator-system",
+	}.Ensure(context.Background())
+
+	g.Expect(err).To(MatchError(claimerrors.ClientCertificatePostgresVersionUnsupported{
+		Version: "15.4",
+		Minimum: postgres.ClientCertificateGroupMinMajor,
+	}))
+	g.Expect(pg.createdRoles).To(BeEmpty())
+	g.Expect(pg.execSQLs).To(BeEmpty())
 }
 
 func TestEnsure_ClientCertificateUnsupportedProvider(t *testing.T) {
@@ -761,6 +872,8 @@ func TestEnsure_ClientCertificateUnsupportedProvider(t *testing.T) {
 func TestEnsure_ClientCertificateRejectsUnparseableServerCA(t *testing.T) {
 	g := NewWithT(t)
 	claim := clientCertClaim()
+	caCert, _ := clientCA(t)
+	issuer, caSecret := clientCAIssuerWithSecret(t, caCert)
 	pg := &trackingClient{
 		cfg:       providerConfig(),
 		databases: map[string]bool{"analytics": true},
@@ -769,7 +882,7 @@ func TestEnsure_ClientCertificateRejectsUnparseableServerCA(t *testing.T) {
 	cfg.SSLRootCert = "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----"
 
 	_, err := databaseclaim.DatabaseProvisioner{
-		Client:            fakeClient(t, clientCAIssuer()),
+		Client:            fakeClient(t, issuer, caSecret),
 		Claim:             claim,
 		Provider:          internalClientAuthProvider(),
 		Postgres:          pg,
@@ -831,6 +944,12 @@ func clientCertClaim() *infraApi.DatabaseClaim {
 	return claim
 }
 
+func clientCertificateGroupGrantSQL(role string) string {
+	return fmt.Sprintf("GRANT %s TO %s WITH INHERIT FALSE, SET FALSE",
+		postgres.QuoteIdentifier(postgres.ClientCertificateGroup),
+		postgres.QuoteIdentifier(role))
+}
+
 func internalClientAuthProvider() *infraApi.DatabaseProvider {
 	return &infraApi.DatabaseProvider{
 		ObjectMeta: metav1.ObjectMeta{Name: "rhai-db"},
@@ -848,33 +967,64 @@ func internalClientAuthProvider() *infraApi.DatabaseProvider {
 func tlsReadyConfig(t *testing.T) postgres.Config {
 	t.Helper()
 	cfg := providerConfig()
-	cert, _ := tlsPairForRole(t, "test-ca")
+	cert, _ := clientCA(t)
 	cfg.SSLRootCert = string(cert)
 	return cfg
 }
 
-func clientCAIssuer() *unstructured.Unstructured {
+func clientCAIssuerWithSecret(t *testing.T, caCertPEM []byte) (*unstructured.Unstructured, *corev1.Secret) {
+	t.Helper()
+	g := NewWithT(t)
+	name := dbcontroller.InternalClientCAIssuerName("rhai-db")
 	obj := &unstructured.Unstructured{Object: map[string]any{}}
 	obj.SetGroupVersionKind(gvk.CertManagerIssuer)
-	obj.SetName(dbcontroller.InternalClientCAIssuerName("rhai-db"))
+	obj.SetName(name)
 	obj.SetNamespace("opendatahub-db")
-	return obj
+	g.Expect(unstructured.SetNestedField(obj.Object, name, "spec", "ca", "secretName")).To(Succeed())
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "opendatahub-db"},
+		Data:       map[string][]byte{postgres.SecretKeyTLSCert: caCertPEM},
+	}
+	return obj, secret
 }
 
-func tlsPairForRole(t *testing.T, role string) (certPEM, keyPEM []byte) {
+func clientCA(t *testing.T) (certPEM []byte, key *rsa.PrivateKey) {
 	t.Helper()
 	g := NewWithT(t)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	g.Expect(err).NotTo(HaveOccurred())
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "client-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	g.Expect(err).NotTo(HaveOccurred())
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), key
+}
+
+func tlsPairSignedBy(t *testing.T, role string, caCertPEM []byte, caKey *rsa.PrivateKey) (certPEM, keyPEM []byte) {
+	t.Helper()
+	g := NewWithT(t)
+	block, _ := pem.Decode(caCertPEM)
+	g.Expect(block).NotTo(BeNil())
+	caCert, err := x509.ParseCertificate(block.Bytes)
+	g.Expect(err).NotTo(HaveOccurred())
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	g.Expect(err).NotTo(HaveOccurred())
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: role},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
 	g.Expect(err).NotTo(HaveOccurred())
 	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
@@ -920,6 +1070,8 @@ type trackingClient struct {
 	extensionAvailableByName map[string]bool
 	execSQLs                 []string
 	parent                   *trackingClient
+	// serverVersionNum is PostgreSQL server_version_num. Zero means 16.0.
+	serverVersionNum int
 }
 
 func (t *trackingClient) root() *trackingClient {
@@ -987,6 +1139,12 @@ func (t *trackingClient) QueryRow(_ context.Context, sql string, args ...any) (p
 		root.roles = map[string]bool{}
 	}
 	switch {
+	case strings.Contains(sql, "server_version_num"):
+		version := root.serverVersionNum
+		if version == 0 {
+			version = 160000
+		}
+		return intRow{version}, nil
 	case strings.Contains(sql, "pg_database"):
 		name, _ := args[0].(string)
 		return boolRow{root.databases[name]}, nil
@@ -1014,6 +1172,20 @@ func (t *trackingClient) QueryRow(_ context.Context, sql string, args ...any) (p
 	default:
 		return boolRow{false}, nil
 	}
+}
+
+type intRow struct{ v int }
+
+func (r intRow) Scan(dest ...any) error {
+	if len(dest) != 1 {
+		return fmt.Errorf("expected 1 dest")
+	}
+	ptr, ok := dest[0].(*int)
+	if !ok {
+		return fmt.Errorf("expected *int")
+	}
+	*ptr = r.v
+	return nil
 }
 
 type boolRow struct{ v bool }

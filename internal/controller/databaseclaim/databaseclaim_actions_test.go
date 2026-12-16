@@ -446,6 +446,41 @@ func TestProvisionAction_CertManagerUnavailable(t *testing.T) {
 	g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonCertManagerUnavailable))
 }
 
+func TestFinishClientCertificateProvision_PostgreSQLBefore16(t *testing.T) {
+	g := NewWithT(t)
+	claim := &infraApi.DatabaseClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "analytics", Namespace: "app", UID: "claim-uid"},
+		Spec: infraApi.DatabaseClaimSpec{
+			Auth: &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate},
+		},
+	}
+	provider := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-pg"},
+		Spec:       infraApi.DatabaseProviderSpec{Type: infraApi.ProviderTypeExternal},
+	}
+	cli := fake.NewClientBuilder().WithScheme(claimTestScheme(t)).WithObjects(claim).Build()
+	rr := claimTestRequest(t, cli, claim)
+	m := &Controller{Options: Options{
+		cfg: &moduleconfig.Config{OperatorNamespace: "odh-db-operator-system"},
+	}}
+
+	err := m.finishClientCertificateProvision(rr, claim, provider, claimerrors.ClientCertificatePostgresVersionUnsupported{
+		Version: "15.4",
+		Minimum: postgres.ClientCertificateGroupMinMajor,
+	})
+	g.Expect(err).To(HaveOccurred())
+	var stop odherrors.StopError
+	g.Expect(errors.As(err, &stop)).To(BeTrue())
+	g.Expect(stop.RequeueAfter()).To(Equal(m.retryInterval()))
+	g.Expect(rr.Resources).To(BeEmpty())
+	provisioned := conditions.FindStatusCondition(claim, ConditionProvisioned)
+	g.Expect(provisioned).NotTo(BeNil())
+	g.Expect(provisioned.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonClientCertificatePostgresVersionUnsupported))
+	g.Expect(provisioned.Message).To(ContainSubstring("PostgreSQL 16 or newer"))
+	g.Expect(provisioned.Message).To(ContainSubstring("15.4"))
+}
+
 func TestStopClientCertificate_ReportsUnclassifiedError(t *testing.T) {
 	g := NewWithT(t)
 	claim := &infraApi.DatabaseClaim{

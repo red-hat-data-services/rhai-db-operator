@@ -80,11 +80,21 @@ func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testin
 		},
 	})).To(Succeed())
 
+	clientCA, clientCAKey := clientCA(t)
 	issuer := &unstructured.Unstructured{Object: map[string]any{}}
 	issuer.SetGroupVersionKind(gvk.CertManagerIssuer)
 	issuer.SetName(issuerName)
 	issuer.SetNamespace(operatorNS)
+	g.Expect(unstructured.SetNestedField(issuer.Object, issuerName, "spec", "ca", "secretName")).To(Succeed())
 	g.Expect(cli.Create(ctx, issuer)).To(Succeed())
+	g.Expect(cli.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: issuerName, Namespace: operatorNS},
+		Type:       corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			postgres.SecretKeyTLSCert: clientCA,
+			postgres.SecretKeyTLSKey:  encodeECPrivateKey(t, clientCAKey),
+		},
+	})).To(Succeed())
 
 	dbProvider := &infraApi.DatabaseProvider{
 		ObjectMeta: metav1.ObjectMeta{Name: provider},
@@ -137,7 +147,7 @@ func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testin
 	current := &infraApi.DatabaseClaim{}
 	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), current)).To(Succeed())
 	role := dbcontroller.RoleNameForClientCertificate(current.UID)
-	certPEM, keyPEM := clientCertForRole(t, role)
+	certPEM, keyPEM := leafSignedBy(t, role, clientCA, clientCAKey)
 	g.Expect(cli.Create(ctx, &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      dbcontroller.ClientCertificateName(current.UID),
@@ -173,6 +183,163 @@ func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testin
 		g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
 		g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
 	}).Should(Succeed(), "issuance Secret watch should publish the client certificate")
+}
+
+func TestClientCertificateClaim_MissingIssuerIsDiagnosable(t *testing.T) {
+	ctx, cli := startDatabaseClaimEnv(t,
+		certManagerCRD("issuers", "Issuer"),
+		certManagerCRD("certificates", "Certificate"),
+	)
+	g := NewWithT(t)
+
+	serverCA, _ := clientCertForRole(t, "test-ca")
+
+	const (
+		operatorNS = moduleconfig.DefaultOperatorNS
+		adminNS    = "db-admin-missing-issuer"
+		claimNS    = "cert-missing-issuer"
+		claimName  = "analytics"
+		provider   = "shared-pg"
+		issuerName = "pg-client-ca"
+	)
+
+	for _, name := range []string{operatorNS, adminNS, claimNS} {
+		g.Expect(cli.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}})).To(Succeed())
+	}
+
+	g.Expect(cli.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "external-admin", Namespace: adminNS},
+		Data: map[string][]byte{
+			postgres.SecretKeyHost:     []byte("postgres.db-admin.svc"),
+			postgres.SecretKeyPort:     []byte("5432"),
+			postgres.SecretKeyUser:     []byte("postgres"),
+			postgres.SecretKeyPassword: []byte("admin-password"),
+			postgres.SecretKeyDatabase: []byte("postgres"),
+			postgres.SecretKeyCA:       serverCA,
+		},
+	})).To(Succeed())
+
+	dbProvider := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: provider},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeExternal,
+			External: &infraApi.ExternalProviderSpec{
+				ConnectionSecretRef: corev1.SecretReference{Name: "external-admin", Namespace: adminNS},
+				Capabilities:        []infraApi.ExternalCapability{infraApi.ExternalCapabilityCreateDatabase},
+				ClientAuth: &infraApi.ExternalProviderClientAuthSpec{
+					IssuerRef: infraApi.CertManagerIssuerRef{Name: issuerName},
+				},
+			},
+		},
+	}
+	g.Expect(cli.Create(ctx, dbProvider)).To(Succeed())
+	dbProvider.Status.Conditions = []fwapi.Condition{{
+		Type:               "Reachable",
+		Status:             metav1.ConditionTrue,
+		Reason:             "Synthetic",
+		LastTransitionTime: metav1.Now(),
+	}}
+	g.Expect(cli.Status().Update(ctx, dbProvider)).To(Succeed())
+
+	claim := &infraApi.DatabaseClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: claimNS},
+		Spec: infraApi.DatabaseClaimSpec{
+			Provider: infraApi.ProviderRef{Name: provider},
+			Database: claimName,
+			Auth:     &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate},
+		},
+	}
+	g.Expect(cli.Create(ctx, claim)).To(Succeed())
+
+	g.Eventually(func(g Gomega) {
+		got := &infraApi.DatabaseClaim{}
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), got)).To(Succeed())
+		provisioned := conditions.FindStatusCondition(got, "Provisioned")
+		g.Expect(provisioned).NotTo(BeNil())
+		g.Expect(provisioned.Status).To(Equal(metav1.ConditionFalse))
+		g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonIssuerNotFound), "%s", provisioned.Message)
+		g.Expect(provisioned.Message).To(ContainSubstring(issuerName))
+		g.Expect(provisioned.Message).To(ContainSubstring(operatorNS))
+	}).Should(Succeed(), "missing Issuer must stay Provisioned=False with IssuerNotFound")
+}
+
+func TestClientCertificateClaim_MissingAdminCAIsDiagnosable(t *testing.T) {
+	ctx, cli := startDatabaseClaimEnv(t,
+		certManagerCRD("issuers", "Issuer"),
+		certManagerCRD("certificates", "Certificate"),
+	)
+	g := NewWithT(t)
+
+	const (
+		operatorNS = moduleconfig.DefaultOperatorNS
+		adminNS    = "db-admin-missing-ca"
+		claimNS    = "cert-missing-ca"
+		claimName  = "analytics"
+		provider   = "shared-pg"
+		issuerName = "pg-client-ca"
+	)
+
+	for _, name := range []string{operatorNS, adminNS, claimNS} {
+		g.Expect(cli.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}})).To(Succeed())
+	}
+
+	g.Expect(cli.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "external-admin", Namespace: adminNS},
+		Data: map[string][]byte{
+			postgres.SecretKeyHost:     []byte("postgres.db-admin.svc"),
+			postgres.SecretKeyPort:     []byte("5432"),
+			postgres.SecretKeyUser:     []byte("postgres"),
+			postgres.SecretKeyPassword: []byte("admin-password"),
+			postgres.SecretKeyDatabase: []byte("postgres"),
+		},
+	})).To(Succeed())
+
+	issuer := &unstructured.Unstructured{Object: map[string]any{}}
+	issuer.SetGroupVersionKind(gvk.CertManagerIssuer)
+	issuer.SetName(issuerName)
+	issuer.SetNamespace(operatorNS)
+	g.Expect(cli.Create(ctx, issuer)).To(Succeed())
+
+	dbProvider := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: provider},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeExternal,
+			External: &infraApi.ExternalProviderSpec{
+				ConnectionSecretRef: corev1.SecretReference{Name: "external-admin", Namespace: adminNS},
+				Capabilities:        []infraApi.ExternalCapability{infraApi.ExternalCapabilityCreateDatabase},
+				ClientAuth: &infraApi.ExternalProviderClientAuthSpec{
+					IssuerRef: infraApi.CertManagerIssuerRef{Name: issuerName},
+				},
+			},
+		},
+	}
+	g.Expect(cli.Create(ctx, dbProvider)).To(Succeed())
+	dbProvider.Status.Conditions = []fwapi.Condition{{
+		Type:               "Reachable",
+		Status:             metav1.ConditionTrue,
+		Reason:             "Synthetic",
+		LastTransitionTime: metav1.Now(),
+	}}
+	g.Expect(cli.Status().Update(ctx, dbProvider)).To(Succeed())
+
+	claim := &infraApi.DatabaseClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: claimNS},
+		Spec: infraApi.DatabaseClaimSpec{
+			Provider: infraApi.ProviderRef{Name: provider},
+			Database: claimName,
+			Auth:     &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate},
+		},
+	}
+	g.Expect(cli.Create(ctx, claim)).To(Succeed())
+
+	g.Eventually(func(g Gomega) {
+		got := &infraApi.DatabaseClaim{}
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), got)).To(Succeed())
+		provisioned := conditions.FindStatusCondition(got, "Provisioned")
+		g.Expect(provisioned).NotTo(BeNil())
+		g.Expect(provisioned.Status).To(Equal(metav1.ConditionFalse))
+		g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonClientCertificateTLSNotReady), "%s", provisioned.Message)
+	}).Should(Succeed(), "missing admin ca.crt must stay Provisioned=False with ClientCertificateTLSNotReady")
 }
 
 func TestClientCertificateClaim_InternalStaysPendingWhenPairPresent(t *testing.T) {
@@ -355,8 +522,54 @@ func clientCertForRole(t *testing.T, role string) (certPEM, keyPEM []byte) {
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	g.Expect(err).NotTo(HaveOccurred())
 	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return certPEM, encodeECPrivateKey(t, key)
+}
+
+func clientCA(t *testing.T) (certPEM []byte, key *ecdsa.PrivateKey) {
+	t.Helper()
+	g := NewWithT(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	g.Expect(err).NotTo(HaveOccurred())
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "client-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	g.Expect(err).NotTo(HaveOccurred())
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), key
+}
+
+func leafSignedBy(t *testing.T, role string, caCertPEM []byte, caKey *ecdsa.PrivateKey) (certPEM, keyPEM []byte) {
+	t.Helper()
+	g := NewWithT(t)
+	block, _ := pem.Decode(caCertPEM)
+	g.Expect(block).NotTo(BeNil())
+	caCert, err := x509.ParseCertificate(block.Bytes)
+	g.Expect(err).NotTo(HaveOccurred())
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	g.Expect(err).NotTo(HaveOccurred())
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: role},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+	g.Expect(err).NotTo(HaveOccurred())
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), encodeECPrivateKey(t, key)
+}
+
+func encodeECPrivateKey(t *testing.T, key *ecdsa.PrivateKey) []byte {
+	t.Helper()
+	g := NewWithT(t)
 	keyBytes, err := x509.MarshalECPrivateKey(key)
 	g.Expect(err).NotTo(HaveOccurred())
-	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes})
-	return certPEM, keyPEM
+	return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes})
 }
