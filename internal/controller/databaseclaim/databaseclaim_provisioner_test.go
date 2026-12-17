@@ -17,9 +17,11 @@ limitations under the License.
 package databaseclaim_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -44,6 +46,7 @@ import (
 
 	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
 	"github.com/opendatahub-io/opendatahub-db-operator/internal/controller/databaseclaim"
+	moduleconfig "github.com/opendatahub-io/opendatahub-db-operator/pkg/config"
 	dbcontroller "github.com/opendatahub-io/opendatahub-db-operator/pkg/controller"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller/claimerrors"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
@@ -599,7 +602,7 @@ func TestEnsure_ClientCertificatePublishesPair(t *testing.T) {
 	issuance := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      dbcontroller.ClientCertificateName(claim.UID),
-			Namespace: "opendatahub-db",
+			Namespace: moduleconfig.DefaultOperatorNS,
 		},
 		Data: map[string][]byte{
 			postgres.SecretKeyTLSCert: certPEM,
@@ -614,11 +617,11 @@ func TestEnsure_ClientCertificatePublishesPair(t *testing.T) {
 	secret, err := databaseclaim.DatabaseProvisioner{
 		Client:            fakeClient(t, issuer, caSecret, issuance),
 		Claim:             claim,
-		Provider:          internalClientAuthProvider(),
+		Provider:          externalClientAuthProvider(),
 		Postgres:          pg,
 		ProviderConfig:    tlsReadyConfig(t),
 		ClientFactory:     testDBClientFactory(pg),
-		OperatorNamespace: "odh-db-operator-system",
+		OperatorNamespace: moduleconfig.DefaultOperatorNS,
 	}.Ensure(context.Background())
 
 	g.Expect(err).NotTo(HaveOccurred())
@@ -645,11 +648,11 @@ func TestEnsure_ClientCertificateWaitsForIssuanceSecret(t *testing.T) {
 	_, err := databaseclaim.DatabaseProvisioner{
 		Client:            fakeClient(t, issuer, caSecret),
 		Claim:             claim,
-		Provider:          internalClientAuthProvider(),
+		Provider:          externalClientAuthProvider(),
 		Postgres:          pg,
 		ProviderConfig:    tlsReadyConfig(t),
 		ClientFactory:     testDBClientFactory(pg),
-		OperatorNamespace: "odh-db-operator-system",
+		OperatorNamespace: moduleconfig.DefaultOperatorNS,
 	}.Ensure(context.Background())
 
 	g.Expect(err).To(MatchError(claimerrors.CertificateNotReady{}))
@@ -679,15 +682,15 @@ func TestEnsure_ClientCertificateReportsIssuerBlocker(t *testing.T) {
 	_, err := databaseclaim.DatabaseProvisioner{
 		Client:            fakeClient(t, issuer, caSecret),
 		Claim:             claim,
-		Provider:          internalClientAuthProvider(),
+		Provider:          externalClientAuthProvider(),
 		Postgres:          pg,
 		ProviderConfig:    tlsReadyConfig(t),
 		ClientFactory:     testDBClientFactory(pg),
-		OperatorNamespace: "odh-db-operator-system",
+		OperatorNamespace: moduleconfig.DefaultOperatorNS,
 	}.Ensure(context.Background())
 
 	g.Expect(err).To(MatchError(claimerrors.CertificateNotReady{
-		Detail: "Issuer DoesNotExist; inspect Issuer opendatahub-db/rhai-db-client-ca",
+		Detail: "Issuer DoesNotExist; inspect Issuer odh-db-operator-system/rhai-db-client-ca",
 	}))
 	g.Expect(err.Error()).NotTo(ContainSubstring("not found"))
 	g.Expect(pg.createdRoles).To(Equal([]string{role, postgres.ClientCertificateGroup}))
@@ -719,11 +722,11 @@ func TestEnsure_ClientCertificateKeepsPreviousPair(t *testing.T) {
 	secret, err := databaseclaim.DatabaseProvisioner{
 		Client:            fakeClient(t, existing, issuer, caSecret),
 		Claim:             claim,
-		Provider:          internalClientAuthProvider(),
+		Provider:          externalClientAuthProvider(),
 		Postgres:          pg,
 		ProviderConfig:    newCfg,
 		ClientFactory:     testDBClientFactory(pg),
-		OperatorNamespace: "odh-db-operator-system",
+		OperatorNamespace: moduleconfig.DefaultOperatorNS,
 	}.Ensure(context.Background())
 
 	g.Expect(err).NotTo(HaveOccurred())
@@ -751,7 +754,7 @@ func TestEnsure_ClientCertificateRejectsPairFromPreviousIssuer(t *testing.T) {
 	issuance := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      dbcontroller.ClientCertificateName(claim.UID),
-			Namespace: "opendatahub-db",
+			Namespace: moduleconfig.DefaultOperatorNS,
 		},
 		Data: map[string][]byte{
 			postgres.SecretKeyTLSCert: oldCert,
@@ -771,11 +774,11 @@ func TestEnsure_ClientCertificateRejectsPairFromPreviousIssuer(t *testing.T) {
 	_, err := databaseclaim.DatabaseProvisioner{
 		Client:            fakeClient(t, existing, issuer, caSecret, issuance),
 		Claim:             claim,
-		Provider:          internalClientAuthProvider(),
+		Provider:          externalClientAuthProvider(),
 		Postgres:          pg,
 		ProviderConfig:    tlsReadyConfig(t),
 		ClientFactory:     testDBClientFactory(pg),
-		OperatorNamespace: "odh-db-operator-system",
+		OperatorNamespace: moduleconfig.DefaultOperatorNS,
 	}.Ensure(context.Background())
 
 	g.Expect(err).To(MatchError(claimerrors.CertificateInvalid{
@@ -796,11 +799,11 @@ func TestEnsure_PasswordDoesNotGrantClientCertificateGroup(t *testing.T) {
 	_, err := databaseclaim.DatabaseProvisioner{
 		Client:            fakeClient(t),
 		Claim:             claim,
-		Provider:          internalProvider(),
+		Provider:          externalClientAuthProvider(),
 		Postgres:          pg,
 		ProviderConfig:    providerConfig(),
 		ClientFactory:     testDBClientFactory(pg),
-		OperatorNamespace: "odh-db-operator-system",
+		OperatorNamespace: moduleconfig.DefaultOperatorNS,
 	}.Ensure(context.Background())
 
 	g.Expect(err).NotTo(HaveOccurred())
@@ -823,11 +826,11 @@ func TestEnsure_ClientCertificateRejectsPostgreSQLBefore16(t *testing.T) {
 	_, err := databaseclaim.DatabaseProvisioner{
 		Client:            fakeClient(t, issuer, caSecret),
 		Claim:             claim,
-		Provider:          internalClientAuthProvider(),
+		Provider:          externalClientAuthProvider(),
 		Postgres:          pg,
 		ProviderConfig:    tlsReadyConfig(t),
 		ClientFactory:     testDBClientFactory(pg),
-		OperatorNamespace: "odh-db-operator-system",
+		OperatorNamespace: moduleconfig.DefaultOperatorNS,
 	}.Ensure(context.Background())
 
 	g.Expect(err).To(MatchError(claimerrors.ClientCertificatePostgresVersionUnsupported{
@@ -836,6 +839,93 @@ func TestEnsure_ClientCertificateRejectsPostgreSQLBefore16(t *testing.T) {
 	}))
 	g.Expect(pg.createdRoles).To(BeEmpty())
 	g.Expect(pg.execSQLs).To(BeEmpty())
+}
+
+func TestEnsure_ClientCertificateChecksPublishedPairWhenReplacementIsRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		publishedUsable bool
+	}{
+		{name: "published pair still works", publishedUsable: true},
+		{name: "published pair is also rejected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			claim := clientCertClaim()
+			role := dbcontroller.RoleNameForClientCertificate(claim.UID)
+			caCert, caKey := clientCA(t)
+			previousCA, previousKey := clientCA(t)
+			publishedCert, publishedKey := tlsPairSignedBy(t, role, previousCA, previousKey)
+			candidateCert, candidateKey := tlsPairSignedBy(t, role, caCert, caKey)
+			provider := internalClientAuthProvider()
+			issuer, _ := clientCAIssuerWithSecret(t, caCert)
+			trust := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: provider.Spec.Internal.Namespace,
+					Name:      dbcontroller.InternalClientAuthConfigMapName(provider.Name),
+					OwnerReferences: []metav1.OwnerReference{
+						*metav1.NewControllerRef(provider, infraApi.GroupVersion.WithKind("DatabaseProvider")),
+					},
+				},
+				Data: map[string]string{postgres.SecretKeyCA: string(caCert) + string(previousCA)},
+			}
+			publishedBlock, _ := pem.Decode(publishedCert)
+			candidateBlock, _ := pem.Decode(candidateCert)
+			providerCfg := tlsReadyConfig(t)
+			existing := credentialsSecretOwnedBy(t, claim.Name, claim.Namespace, claim)
+			g.Expect(dbcontroller.ApplyClientCertificateCredentials(
+				existing, providerCfg, role, publishedCert, publishedKey, "analytics", claim.UID)).To(Succeed())
+			issuance := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      dbcontroller.ClientCertificateName(claim.UID),
+					Namespace: moduleconfig.DefaultOperatorNS,
+				},
+				Data: map[string][]byte{
+					postgres.SecretKeyTLSCert: candidateCert,
+					postgres.SecretKeyTLSKey:  candidateKey,
+				},
+			}
+			pg := &trackingClient{cfg: providerCfg, databases: map[string]bool{"analytics": true}, roles: map[string]bool{role: true}}
+			var attempts []string
+			rejected := errors.New("certificate authentication failed")
+			factory := func(_ context.Context, cfg postgres.Config) (postgres.Client, error) {
+				tlsCfg := &tls.Config{}
+				cfg.TLSConfigMutator(tlsCfg)
+				g.Expect(tlsCfg.Certificates).To(HaveLen(1))
+				leaf := tlsCfg.Certificates[0].Certificate[0]
+				if bytes.Equal(leaf, candidateBlock.Bytes) {
+					attempts = append(attempts, "candidate")
+					return &trackingClient{pingErr: rejected}, nil
+				}
+				g.Expect(bytes.Equal(leaf, publishedBlock.Bytes)).To(BeTrue(), "expected the previously published certificate")
+				attempts = append(attempts, "published")
+				if tc.publishedUsable {
+					return &trackingClient{}, nil
+				}
+				return &trackingClient{pingErr: rejected}, nil
+			}
+
+			secret, err := databaseclaim.DatabaseProvisioner{
+				Client:            fakeClient(t, existing, issuer, trust, issuance),
+				Claim:             claim,
+				Provider:          provider,
+				Postgres:          pg,
+				ProviderConfig:    providerCfg,
+				ClientFactory:     factory,
+				OperatorNamespace: moduleconfig.DefaultOperatorNS,
+			}.Ensure(t.Context())
+
+			g.Expect(attempts).To(Equal([]string{"candidate", "published"}))
+			if tc.publishedUsable {
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(publishedCert))
+				g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(publishedKey))
+				return
+			}
+			g.Expect(err).To(MatchError(claimerrors.ClientCertificateLoginFailed{Cause: rejected}))
+			g.Expect(secret).To(BeNil())
+		})
+	}
 }
 
 func TestEnsure_ClientCertificateUnsupportedProvider(t *testing.T) {
@@ -859,7 +949,7 @@ func TestEnsure_ClientCertificateUnsupportedProvider(t *testing.T) {
 		Postgres:          pg,
 		ProviderConfig:    tlsReadyConfig(t),
 		ClientFactory:     testDBClientFactory(pg),
-		OperatorNamespace: "odh-db-operator-system",
+		OperatorNamespace: moduleconfig.DefaultOperatorNS,
 	}.Ensure(context.Background())
 
 	g.Expect(err).To(MatchError(claimerrors.ClientCertificateNotSupported{
@@ -888,7 +978,7 @@ func TestEnsure_ClientCertificateRejectsUnparseableServerCA(t *testing.T) {
 		Postgres:          pg,
 		ProviderConfig:    cfg,
 		ClientFactory:     testDBClientFactory(pg),
-		OperatorNamespace: "odh-db-operator-system",
+		OperatorNamespace: moduleconfig.DefaultOperatorNS,
 	}.Ensure(context.Background())
 
 	g.Expect(err).To(MatchError(claimerrors.ClientCertificateServerTrustInvalid{Provider: "rhai-db"}))
@@ -950,9 +1040,23 @@ func clientCertificateGroupGrantSQL(role string) string {
 		postgres.QuoteIdentifier(role))
 }
 
+func externalClientAuthProvider() *infraApi.DatabaseProvider {
+	return &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "external"},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeExternal,
+			External: &infraApi.ExternalProviderSpec{
+				ClientAuth: &infraApi.ExternalProviderClientAuthSpec{
+					IssuerRef: infraApi.CertManagerIssuerRef{Name: dbcontroller.InternalClientCAIssuerName("rhai-db")},
+				},
+			},
+		},
+	}
+}
+
 func internalClientAuthProvider() *infraApi.DatabaseProvider {
 	return &infraApi.DatabaseProvider{
-		ObjectMeta: metav1.ObjectMeta{Name: "rhai-db"},
+		ObjectMeta: metav1.ObjectMeta{Name: "rhai-db", UID: "internal-provider-uid"},
 		Spec: infraApi.DatabaseProviderSpec{
 			Type: infraApi.ProviderTypeInternal,
 			Internal: &infraApi.InternalProviderSpec{
@@ -979,10 +1083,10 @@ func clientCAIssuerWithSecret(t *testing.T, caCertPEM []byte) (*unstructured.Uns
 	obj := &unstructured.Unstructured{Object: map[string]any{}}
 	obj.SetGroupVersionKind(gvk.CertManagerIssuer)
 	obj.SetName(name)
-	obj.SetNamespace("opendatahub-db")
+	obj.SetNamespace(moduleconfig.DefaultOperatorNS)
 	g.Expect(unstructured.SetNestedField(obj.Object, name, "spec", "ca", "secretName")).To(Succeed())
 	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "opendatahub-db"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: moduleconfig.DefaultOperatorNS},
 		Data:       map[string][]byte{postgres.SecretKeyTLSCert: caCertPEM},
 	}
 	return obj, secret
@@ -1060,6 +1164,7 @@ func credentialsSecretOwnedBy(t *testing.T, name, namespace string, owner metav1
 
 type trackingClient struct {
 	cfg                      postgres.Config
+	pingErr                  error
 	databases                map[string]bool
 	roles                    map[string]bool
 	createdDatabases         []string
@@ -1095,7 +1200,7 @@ func (t *trackingClient) execSQLsContainingCreateExtension(name string) bool {
 func (t *trackingClient) Config() postgres.Config { return t.cfg }
 func (t *trackingClient) Close()                  {}
 func (t *trackingClient) Ping(context.Context) error {
-	return nil
+	return t.pingErr
 }
 
 func (t *trackingClient) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {

@@ -278,6 +278,11 @@ func runPod(
 	}
 }
 
+const (
+	consumerShell    = "/bin/sh"
+	shellExitOnError = "-ec"
+)
+
 func consumerPod(namespace, secretName, image string, withCA bool) *corev1.Pod {
 	secretField := func(envName, key string) corev1.EnvVar {
 		return corev1.EnvVar{
@@ -294,7 +299,7 @@ func consumerPod(namespace, secretName, image string, withCA bool) *corev1.Pod {
 			Containers: []corev1.Container{{
 				Name:    "consumer",
 				Image:   image,
-				Command: []string{"/bin/sh", "-ec", consumerScript},
+				Command: []string{consumerShell, shellExitOnError, consumerScript},
 				Env: []corev1.EnvVar{
 					secretField("DB_HOST", "host"),
 					secretField("DB_PORT", "port"),

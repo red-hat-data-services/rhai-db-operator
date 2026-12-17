@@ -18,7 +18,9 @@ package databaseclaim
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -207,6 +209,11 @@ func (p DatabaseProvisioner) ensureCertLoginRole(ctx context.Context, role strin
 	if err := postgres.GrantClientCertificateGroup(ctx, p.Postgres, role); err != nil {
 		return dbcontroller.WrapQuickRetry("granting client certificate group", err)
 	}
+	if roleExists && p.Provider.Spec.Type == infraApi.ProviderTypeInternal {
+		if err := postgres.ClearRolePasswordIfSet(ctx, p.Postgres, role); err != nil {
+			return dbcontroller.WrapQuickRetry("clearing Internal certificate login password", err)
+		}
+	}
 	return nil
 }
 
@@ -280,29 +287,65 @@ func (p DatabaseProvisioner) publishClientCertificateCredentials(
 	issuerObj *unstructured.Unstructured,
 	role, database string,
 ) error {
-	caPEM, err := dbcontroller.ClientCertificateIssuerCAPEM(ctx, p.Client, issuerObj)
+	caPEM, err := p.clientCertificateCAPEM(ctx, issuerObj)
 	if err != nil {
-		// Fail closed: without the current Issuer CA we cannot verify a pair
-		// (including clientCertificateSecretUsable below). A transient API
-		// error therefore looks like not-ready until the next successful
-		// reconcile, same as refusing to keep credentials we cannot re-check
-		// after rotation.
 		return err
 	}
 	certPEM, keyPEM, err := p.issuanceTLSPair(ctx, issuer)
 	if err == nil {
 		err = dbcontroller.ValidateClientCertificatePair(certPEM, keyPEM, role, caPEM)
 	}
+	if err == nil {
+		err = p.verifyClientCertificateLogin(ctx, role, database, certPEM, keyPEM)
+	}
 	if err != nil {
-		if !clientCertificateSecretUsable(secret, p.Claim.UID, role, caPEM) {
+		internal := p.Provider.Spec.Type == infraApi.ProviderTypeInternal
+		if !clientCertificateSecretUsable(secret, p.Claim.UID, role, caPEM, internal) {
 			return err
 		}
-		// Keep the usable pair, but rewrite connection fields so host/port/CA
-		// and sslmode cannot drift while issuance is temporarily unavailable.
 		certPEM = secret.Data[postgres.SecretKeyTLSCert]
 		keyPEM = secret.Data[postgres.SecretKeyTLSKey]
+		if p.verifyClientCertificateLogin(ctx, role, database, certPEM, keyPEM) != nil {
+			return err
+		}
 	}
 	return dbcontroller.ApplyClientCertificateCredentials(secret, p.ProviderConfig, role, certPEM, keyPEM, database, p.Claim.UID)
+}
+
+func (p DatabaseProvisioner) clientCertificateCAPEM(ctx context.Context, issuerObj *unstructured.Unstructured) ([]byte, error) {
+	if p.Provider.Spec.Type == infraApi.ProviderTypeInternal {
+		return dbcontroller.InternalClientCAPEM(ctx, p.Client, p.Provider, p.OperatorNamespace)
+	}
+	return dbcontroller.ClientCertificateIssuerCAPEM(ctx, p.Client, issuerObj)
+}
+
+func (p DatabaseProvisioner) verifyClientCertificateLogin(ctx context.Context, role, database string, certPEM, keyPEM []byte) error {
+	if p.Provider.Spec.Type != infraApi.ProviderTypeInternal {
+		return nil
+	}
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return claimerrors.CertificateInvalid{Detail: "tls.crt and tls.key are not a matching pair"}
+	}
+	cfg := p.ProviderConfig
+	cfg.User = role
+	cfg.DBName = database
+	cfg.Password = odhsecret.SecretString{}
+	cfg.SSLMode = postgres.SSLModeVerifyFull
+	cfg.TLSConfigMutator = func(config *tls.Config) {
+		config.Certificates = []tls.Certificate{pair}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	pgClient, err := dbcontroller.OpenClient(probeCtx, cfg, p.ClientFactory)
+	if err != nil {
+		return claimerrors.ClientCertificateLoginFailed{Cause: err}
+	}
+	defer pgClient.Close()
+	if err := pgClient.Ping(probeCtx); err != nil {
+		return claimerrors.ClientCertificateLoginFailed{Cause: err}
+	}
+	return nil
 }
 
 func (p DatabaseProvisioner) issuanceTLSPair(
@@ -334,13 +377,14 @@ func (p DatabaseProvisioner) certificateNotReady(ctx context.Context, issuer dbc
 	}
 }
 
-func clientCertificateSecretUsable(secret *corev1.Secret, claimUID types.UID, role string, caPEM []byte) bool {
+func clientCertificateSecretUsable(secret *corev1.Secret, claimUID types.UID, role string, caPEM []byte, internal bool) bool {
 	if secret == nil || secret.ResourceVersion == "" {
 		return false
 	}
 	cert, key := secret.Data[postgres.SecretKeyTLSCert], secret.Data[postgres.SecretKeyTLSKey]
-	if dbcontroller.ValidateClientCertificatePair(cert, key, role, caPEM) != nil {
-		return false
+	validate := dbcontroller.ValidateClientCertificatePair
+	if internal {
+		validate = dbcontroller.ValidateInternalClientCertificatePair
 	}
-	return dbcontroller.CredentialStampMatches(secret, claimUID, role)
+	return validate(cert, key, role, caPEM) == nil && dbcontroller.CredentialStampMatches(secret, claimUID, role)
 }

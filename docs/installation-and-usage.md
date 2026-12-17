@@ -150,9 +150,44 @@ Administrators must also configure PostgreSQL 16 or newer with client-CA trust, 
 privileges; see
 [External client-certificate login](external-client-certificates.md).
 
-Internal providers do not accept ClientCertificate claims yet. Those claims stay
-`Provisioned=False` with reason `ClientCertificateNotSupported` until Internal
-client-CA issuance and PostgreSQL certificate logins are wired.
+For an Internal provider, set `spec.internal.clientAuth: {}` and enable
+`spec.internal.tls` on the provider. The operator creates a dedicated client CA
+and namespaced Issuer in the operator namespace. Restrict access to the signing
+Secret and to certificate issuance in that namespace. Deny tenants `get`, `list`,
+and `watch` access to each claim's issuance Secret (`cc-<claim UID>`) in the
+operator namespace and prevent tenants from mounting these Secrets in Pods. The
+issuance Secrets contain `tls.key` and are accessible only to the operator,
+cert-manager, and cluster administrators. PostgreSQL trusts the public client CA,
+and claim Secrets carry the CA that consumers use to verify the server.
+
+Enabling or disabling client authentication restarts the single PostgreSQL pod.
+The operator upgrade that introduces the managed login rules also restarts
+existing Internal PostgreSQL pods. The provider reuses its PVC and existing
+password credentials. Internal providers running PostgreSQL 15 or older use the
+image's password rules and retain configured server TLS. Certificate claims on
+those providers report `ClientCertificatePostgresVersionUnsupported`.
+
+Check `ClientAuthReady` for PostgreSQL certificate login readiness and
+`ClientCertificateIssuanceReady` for signer errors and the client CA's expiry date.
+During a signer outage, claims keep `Provisioned=True` while PostgreSQL still
+accepts their published credentials. When public client trust is unavailable,
+PostgreSQL continues to serve password claims and rejects certificate-only roles.
+See [Replace an Internal client CA](#replace-an-internal-client-ca) for recovery.
+
+Before enabling Internal client authentication, check password-based clients
+that already present a TLS client certificate. PostgreSQL checks any certificate
+presented during the TLS handshake against the provider's client CA. It rejects
+an untrusted certificate before password authentication starts.
+[PostgreSQL server TLS](https://www.postgresql.org/docs/16/ssl-tcp.html#SSL-CLIENT-CERTIFICATES)
+
+For libpq password connections, set `sslcertmode=disable` or
+`PGSSLCERTMODE=disable` if your libpq version supports it. With older versions,
+clear the connection's `sslcert` and `sslkey` settings and the `PGSSLCERT` and
+`PGSSLKEY` environment variables. Run the client with a profile that has no
+certificate at libpq's default path, such as `~/.postgresql/postgresql.crt`.
+Keep `sslmode=verify-full` and the server CA configured for these connections.
+[libpq connection options](https://www.postgresql.org/docs/16/libpq-connect.html#LIBPQ-CONNECT-SSLCERTMODE) ·
+[libpq certificate files](https://www.postgresql.org/docs/16/libpq-ssl.html#LIBPQ-SSL-CLIENTCERT)
 
 Apply the claim and check its `Provisioned` condition. The operator writes connection credentials to
 a Secret in the claim's namespace; by default, the Secret has the same name as the claim:
@@ -176,6 +211,35 @@ is blocked while one exists, because pruning the provider CRD cascades it and it
 The internal PVC and admin Secret of the default provider remain after removal so the data
 can be recovered or deleted explicitly by an administrator.
 
+## Replace an Internal client CA
+
+For a missing signing Secret, restore its original CA certificate and key from
+backup if the CA is still valid. To replace an expired or expiring CA, update
+`tls.crt` and `tls.key` together in the `<provider>-client-ca-key` Secret in the
+operator namespace. Keep the Secret's provider owner reference and managed
+labels. Supply a single self-signed CA certificate with certificate-signing
+usage and its matching private key. Leave the provider's client-auth ConfigMap
+in place so the operator can retain the previous public CA during the change.
+
+The operator first rolls out PostgreSQL with both roots, then requests new
+client certificates from cert-manager. It publishes each replacement after a
+successful PostgreSQL login. It removes the previous CA after the affected
+claims' credential Secrets contain their replacements. An expired CA cannot
+authenticate clients during the overlap. Both trust changes restart the single
+PostgreSQL pod, so schedule a maintenance window for a planned replacement.
+If the trust ConfigMap is missing or unusable, the operator rebuilds it from the
+active signer. A changed signing CA still triggers replacement claim
+certificates. If cert-manager uses the previous signer for a replacement, the
+operator requests another issuance.
+
+Watch `ClientCertificateIssuanceReady`, `ClientAuthReady`, and each affected
+claim's `Provisioned` condition. After its credential Secret updates, reload or
+restart each consumer that caches the old certificate and verify it can open a
+new connection. If a claim is still waiting, check its `cc-<claim UID>` Certificate
+and the provider's `<provider>-client-ca` Issuer in the operator namespace.
+To roll back while the original CA is still valid, restore its signing pair in
+the same Secret. The operator uses the same trust and reissuance sequence.
+
 ## Status and limitations
 
 Check provider and claim conditions with `oc get databaseproviders` and
@@ -193,8 +257,8 @@ decisions. Go clients can identify it with
 [`ConditionOperationalLimitations`](../api/infrastructure/v1alpha1/databaseprovider_types.go).
 
 External providers remain the administrator's responsibility. Claims retain database data when
-deleted by default, and the operator does not provide automated credential rotation. See
-[architecture](../ARCHITECTURE.md#provider-backends) for the operational boundaries.
+deleted by default. See [architecture](../ARCHITECTURE.md#provider-backends)
+for the operational boundaries.
 
 ## Support and contributing
 

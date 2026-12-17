@@ -104,8 +104,7 @@ type ExternalProviderSpec struct {
 
 // InternalProviderClientAuthSpec opts an Internal provider into serving
 // DatabaseClaims that request ClientCertificate authentication. Presence of
-// this block enables the opt-in; an empty object is valid. Issuer creation and
-// PostgreSQL client-trust wiring are separate work.
+// this block enables the opt-in. An empty object is valid.
 type InternalProviderClientAuthSpec struct{}
 
 type CertManagerIssuerRef struct {
@@ -212,8 +211,7 @@ type InternalProviderSpec struct {
 
 	// ClientAuth opts this provider into ClientCertificate DatabaseClaims.
 	// Presence of this block enables the opt-in; an empty object is valid.
-	// Requires server TLS. Issuer and PostgreSQL client-trust wiring are
-	// separate work.
+	// Requires server TLS and provisions a client CA dedicated to this provider.
 	// +optional
 	ClientAuth *InternalProviderClientAuthSpec `json:"clientAuth,omitempty"`
 

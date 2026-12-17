@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/jackc/pgerrcode"
+
 	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/secret"
 )
@@ -109,7 +111,7 @@ BEGIN
 END
 $$`
 
-// sqlEnsureClientCertificateGroup creates the NOLOGIN group used by External
+// sqlEnsureClientCertificateGroup creates the NOLOGIN group used by
 // client-certificate HBA (+odh_client_certificate). Placeholders: 1) role
 // literal for pg_roles, 2) role identifier for CREATE.
 const sqlEnsureClientCertificateGroup = `DO $$
@@ -127,14 +129,22 @@ const sqlGrantClientCertificateGroup = `GRANT %s TO %s WITH INHERIT FALSE, SET F
 
 // ClientCertificateGroup is the PostgreSQL NOLOGIN role that selects the
 // hostssl ... cert HBA rule for ClientCertificate DatabaseClaim logins.
-// Administrators put +odh_client_certificate in pg_hba.conf; the operator
-// ensures the group exists and grants each cert-mode claim role into it.
+// Internal providers configure pg_hba.conf automatically. External provider
+// administrators use +odh_client_certificate in their HBA rules.
 const ClientCertificateGroup = "odh_client_certificate"
 
 // ClientCertificateGroupMinMajor is the oldest PostgreSQL that can grant
 // ClientCertificateGroup membership without INHERIT or SET. Older membership
 // would let every certificate login assume the group.
 const ClientCertificateGroupMinMajor = 16
+
+const sqlClearRolePasswordIfSet = `DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_authid WHERE rolname = %s AND rolpassword IS NOT NULL) THEN
+    ALTER ROLE %s PASSWORD NULL;
+  END IF;
+END
+$$`
 
 // CreateSchema creates a schema if it doesn't already exist. Idempotent.
 func CreateSchema(ctx context.Context, cli Client, schema string) error {
@@ -289,9 +299,16 @@ func ClearRolePassword(ctx context.Context, cli Client, role string) error {
 	return err
 }
 
+// ClearRolePasswordIfSet avoids rewriting the catalog for an already clear
+// password. Reading pg_authid requires the Internal provider's admin role.
+func ClearRolePasswordIfSet(ctx context.Context, cli Client, role string) error {
+	_, err := cli.Exec(ctx, fmt.Sprintf(sqlClearRolePasswordIfSet, QuoteLiteral(role), QuoteIdentifier(role)))
+	return err
+}
+
 // EnsureClientCertificateGroup creates ClientCertificateGroup as a NOLOGIN
-// role if it does not already exist. Concurrent creates that lose on
-// DuplicateObject are treated as success. Callers must not DROP this group
+// role if it does not already exist. Concurrent creates can report either a
+// duplicate role or a catalog uniqueness violation. Callers must not DROP this group
 // when a claim is deleted; other cert-mode roles may still need it.
 func EnsureClientCertificateGroup(ctx context.Context, cli Client) error {
 	stmt := fmt.Sprintf(sqlEnsureClientCertificateGroup,
@@ -299,7 +316,7 @@ func EnsureClientCertificateGroup(ctx context.Context, cli Client) error {
 		QuoteIdentifier(ClientCertificateGroup),
 	)
 	_, err := cli.Exec(ctx, stmt)
-	if err != nil && IsDuplicateObject(err) {
+	if IsDuplicateObject(err) || IsPgError(err, pgerrcode.UniqueViolation) {
 		return nil
 	}
 	return err

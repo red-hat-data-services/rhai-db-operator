@@ -239,3 +239,15 @@ func (e CertificateInvalid) Error() string {
 	}
 	return "client certificate is invalid: " + e.Detail
 }
+
+// ClientCertificateLoginFailed means the Internal server did not accept the
+// candidate connection credentials. Cause comes from the credential-safe client.
+type ClientCertificateLoginFailed struct {
+	Cause error
+}
+
+func (e ClientCertificateLoginFailed) Error() string {
+	return fmt.Sprintf("verifying Internal PostgreSQL client certificate login: %s", e.Cause)
+}
+
+func (e ClientCertificateLoginFailed) Unwrap() error { return e.Cause }

@@ -97,7 +97,7 @@ func NewReconciler(ctx context.Context, mgr ctrl.Manager, cfg *moduleconfig.Conf
 		Watches(&infraApi.DatabaseClaim{}, claimWatchPreds, claimToProvider).
 		WatchesGVK(gvk.CertManagerIssuer,
 			reconciler.Dynamic(reconciler.CrdExists(gvk.CertManagerIssuer)),
-			reconciler.WithPredicates(dependentpred.New()),
+			reconciler.WithPredicates(dependentpred.New(dependentpred.WithWatchStatus(true))),
 		).
 		WatchesGVK(gvk.CertManagerCertificate,
 			reconciler.Dynamic(reconciler.CrdExists(gvk.CertManagerCertificate)),
@@ -111,6 +111,7 @@ func NewReconciler(ctx context.Context, mgr ctrl.Manager, cfg *moduleconfig.Conf
 		WithAction(m.reconcileInternalAction).
 		WithAction(deploy.NewAction(deploy.WithCache(), deploy.WithApplyOrder())).
 		WithAction(m.internalReadinessAction).
+		WithAction(m.internalClientAuthReadinessAction).
 		WithConditions(
 			conditions.Dependent(ConditionReachable, conditions.HealthyWhenTrue),
 			conditions.Dependent(ConditionTLSConfiguration, conditions.HealthyWhenTrue),

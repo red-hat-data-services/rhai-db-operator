@@ -12,11 +12,11 @@ password. Claim API shape and Secret keys are in
 [Installation and usage](installation-and-usage.md) and the
 [credential contract](../ARCHITECTURE.md#credential-contract).
 
-**Scope:** External providers only, on PostgreSQL 16 or newer. Internal claims
-with `auth.method: ClientCertificate` stay `Provisioned=False`
-(`ClientCertificateNotSupported`). Older External servers stay
-`Provisioned=False` (`ClientCertificatePostgresVersionUnsupported`). Password
-claims on those servers are unchanged. `SchemaClaim` is password-only.
+This guide covers External providers on PostgreSQL 16 or newer. Certificate
+claims on older External servers report `ClientCertificatePostgresVersionUnsupported`.
+Those servers can still serve password claims. `SchemaClaim` uses password
+authentication. See [Installation and usage](installation-and-usage.md#request-a-database)
+for Internal provider setup.
 
 ## Configure the provider
 

@@ -11,6 +11,10 @@ const (
 	// fully configured for the current resource.
 	ConditionTLSConfiguration = "TLSConfiguration"
 
+	// Internal providers report PostgreSQL login readiness separately from issuance.
+	ConditionClientAuthReady                = "ClientAuthReady"
+	ConditionClientCertificateIssuanceReady = "ClientCertificateIssuanceReady"
+
 	ReasonTLSNotEnabled   = "TLSNotEnabled"
 	ReasonTLSProvisioning = "TLSProvisioning"
 	ReasonTLSConfigured   = "TLSConfigured"
@@ -32,7 +36,12 @@ const (
 	ReasonSchemaProvisioned        = "SchemaProvisioned"
 
 	ReasonClientCertificateNotSupported               = "ClientCertificateNotSupported"
+	ReasonClientCertificatePostgresVersionUnknown     = "ClientCertificatePostgresVersionUnknown"
 	ReasonClientCertificatePostgresVersionUnsupported = "ClientCertificatePostgresVersionUnsupported"
+	ReasonClientAuthNotReady                          = "ClientAuthNotReady"
+	ReasonClientCARolloutPending                      = "ClientCARolloutPending"
+	ReasonClientCertificateIssuanceNotReady           = "ClientCertificateIssuanceNotReady"
+	ReasonClientCertificateLoginFailed                = "ClientCertificateLoginFailed"
 	ReasonClientCertificateTLSNotReady                = "ClientCertificateTLSNotReady"
 	ReasonClientCertificateServerTrustInvalid         = "ClientCertificateServerTrustInvalid"
 	ReasonIssuerNotFound                              = "IssuerNotFound"
