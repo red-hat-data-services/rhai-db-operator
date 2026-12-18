@@ -182,6 +182,11 @@ func TestInternalProviderClaimLifecycle(t *testing.T) {
 		string(credentials.Data["user"]), expectedSSLMode, image, tlsEnabled)
 	runConsumer(t, ctx, cli, restCfg, namespace.Name, claim.Name, image, tlsEnabled)
 	runAccessorConsumer(t, ctx, cli, restCfg, namespace.Name, claim.Name, image, tlsEnabled)
+	if tlsEnabled {
+		t.Run("enable-client-auth", func(t *testing.T) {
+			verifyInternalClientAuthRollout(t, ctx, cli, restCfg, provider, credentials, operatorNamespace, image)
+		})
+	}
 
 	g.Expect(cli.Delete(ctx, claim, client.Preconditions{UID: &claim.UID})).To(Succeed())
 	g.Eventually(func(g Gomega) {

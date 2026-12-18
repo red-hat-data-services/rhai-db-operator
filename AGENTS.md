@@ -11,6 +11,7 @@ Always load [ARCHITECTURE.md](ARCHITECTURE.md) for repository work.
 - [Project documentation standard](docs/appendix/project-documentation.md): `When creating, reorganizing, or reviewing project documentation`.
 - [Installation and usage](docs/installation-and-usage.md): `When installing, configuring, or operating the database service`.
 - [Component adoption](docs/component-adoption.md): `When adopting the database service in a component`.
+- [External client-certificate login](docs/external-client-certificates.md): `When configuring External clientAuth or ClientCertificate claims against External providers`.
 
 ## AI-specific gotchas
 

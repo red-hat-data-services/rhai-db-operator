@@ -62,14 +62,22 @@ Mount the Secret as files in the component Pod. The Secret has discrete fields,
 not a connection URI. Password claims (the default) publish `host`, `port`,
 `user`, `password`, `dbname`, and `sslmode`. ClientCertificate `DatabaseClaim`s
 omit `password`, set `sslmode` to `verify-full`, and add `tls.crt`/`tls.key`;
-mount those as the driver's client certificate and key. `SchemaClaim` adds
-`schema` and stays password-based; a provider with a CA also adds `ca.crt`.
-Configure your PostgreSQL driver from these fields and use `schema` in
-migrations or the connection's search path. See the
+mount those as the driver's client certificate and key (and do not inject a
+password). Secret volume files are owned by root. For a root-running container,
+mount `tls.key` owner-only (`mode: 0600` or `0400`, or volume
+`defaultMode: 0600`). For a non-root container, set Pod
+`securityContext.fsGroup` to the container's GID and use group-readable mode
+`0640` (or less); `0600` leaves the key unreadable to that process. World bits
+(`0644` and looser) make libpq reject the key. Administrator setup for External
+client certificates is in
+[External client-certificate login](external-client-certificates.md).
+`SchemaClaim` adds `schema` and stays password-based; a provider with a CA also
+adds `ca.crt`. Configure your PostgreSQL driver from these fields and use
+`schema` in migrations or the connection's search path. See the
 [credential contract](../ARCHITECTURE.md#credential-contract).
 
-This Job is a runnable connection and migration check. Save it as
-`database-check.yaml` after creating the claim above:
+This Job is a runnable password-claim connection and migration check. Save it
+as `database-check.yaml` after creating the claim above:
 
 ```yaml
 apiVersion: batch/v1
@@ -124,10 +132,11 @@ conditions. For `sslmode=verify-full`, the consumer must trust the mounted
 `ca.crt` and connect using the Secret's `host` value so hostname verification
 succeeds. Do not print the password or assembled connection string in logs.
 
-For a `DatabaseClaim`, use the [claim example](installation-and-usage.md#request-a-database)
-and mount its Secret, which defaults to the claim name. It has no `schema` key.
-Use the same connection fields in the Job above, omit the `schema` file read,
-and migrate into an application-owned schema:
+For a password `DatabaseClaim`, use the
+[claim example](installation-and-usage.md#request-a-database) and mount its
+Secret, which defaults to the claim name. It has no `schema` key. Reuse the
+Job above: change `secretName`, omit the `schema` file read, and migrate into
+an application-owned schema:
 
 ```sql
 CREATE SCHEMA IF NOT EXISTS app_owned;
@@ -135,6 +144,41 @@ CREATE TABLE IF NOT EXISTS app_owned.adopter_check (value integer PRIMARY KEY);
 ```
 
 Do not assume a `DatabaseClaim` role can create objects in `public`.
+
+For a ClientCertificate `DatabaseClaim`, the Secret has no `password`, so the
+Job above fails with `fe_sendauth: no password supplied`. Adapt it: drop
+`PGPASSWORD`, point `secretName` at the claim Secret, set the key mode for
+your process user, and export the client TLS paths:
+
+```sh
+export PGHOST="$(cat /db/host)"
+export PGPORT="$(cat /db/port)"
+export PGUSER="$(cat /db/user)"
+export PGDATABASE="$(cat /db/dbname)"
+export PGSSLMODE="$(cat /db/sslmode)"
+export PGSSLROOTCERT=/db/ca.crt
+export PGSSLCERT=/db/tls.crt
+export PGSSLKEY=/db/tls.key
+```
+
+Root-running Job (like the example above): `defaultMode: 0600` (or
+`mode: 0600` on the `tls.key` item) is enough. Non-root component: set
+`fsGroup` and `0640` so the process can read the root-owned key; libpq accepts
+that mode when the file is owned by root.
+
+```yaml
+      # Non-root component. Replace 1001 with the container's GID.
+      securityContext:
+        fsGroup: 1001
+      volumes:
+      - name: database
+        secret:
+          secretName: analytics   # DatabaseClaim name
+          defaultMode: 0640
+```
+
+Keep the schema / SQL changes above; only the auth and TLS env differ from the
+password Job.
 
 ## Handle credential changes and removal
 

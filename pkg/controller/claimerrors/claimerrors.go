@@ -142,6 +142,21 @@ func (e ClientCertificateNotSupported) Error() string {
 	return fmt.Sprintf("DatabaseProvider %q does not support ClientCertificate authentication: %s", e.Provider, e.Detail)
 }
 
+// ClientCertificatePostgresVersionUnsupported is returned when the server is
+// older than the minimum that can grant HBA-only client-certificate group
+// membership. Password claims are unaffected.
+type ClientCertificatePostgresVersionUnsupported struct {
+	Version string
+	Minimum int
+}
+
+func (e ClientCertificatePostgresVersionUnsupported) Error() string {
+	return fmt.Sprintf(
+		"ClientCertificate authentication requires PostgreSQL %d or newer; server is %s",
+		e.Minimum, e.Version,
+	)
+}
+
 // ClientCertificateTLSNotReady is returned when the provider is opted in but
 // the server trust bundle is not yet usable for sslmode=verify-full.
 type ClientCertificateTLSNotReady struct {
@@ -212,7 +227,8 @@ func (e CertificateNotReady) Error() string {
 }
 
 // CertificateInvalid is returned when issuance material cannot be published
-// (mismatched pair, wrong CN, or expired leaf).
+// (mismatched pair, wrong CN, expired leaf, or leaf not signed by the current
+// Issuer CA).
 type CertificateInvalid struct {
 	Detail string
 }
@@ -223,3 +239,15 @@ func (e CertificateInvalid) Error() string {
 	}
 	return "client certificate is invalid: " + e.Detail
 }
+
+// ClientCertificateLoginFailed means the Internal server did not accept the
+// candidate connection credentials. Cause comes from the credential-safe client.
+type ClientCertificateLoginFailed struct {
+	Cause error
+}
+
+func (e ClientCertificateLoginFailed) Error() string {
+	return fmt.Sprintf("verifying Internal PostgreSQL client certificate login: %s", e.Cause)
+}
+
+func (e ClientCertificateLoginFailed) Unwrap() error { return e.Cause }

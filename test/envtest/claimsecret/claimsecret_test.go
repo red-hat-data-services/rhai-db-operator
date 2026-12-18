@@ -94,6 +94,9 @@ func (f *fakePostgres) QueryRow(_ context.Context, sql string, args ...any) (pgx
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch {
+	case strings.Contains(sql, "server_version_num"):
+		// Default to PostgreSQL 16 so ClientCertificate group grants succeed.
+		return intRow{160000}, nil
 	case strings.Contains(sql, "pg_database"):
 		return boolRow{f.databases[args[0].(string)]}, nil
 	case strings.Contains(sql, "pg_roles"):
@@ -109,6 +112,17 @@ func (r boolRow) Scan(dest ...any) error {
 	out, ok := dest[0].(*bool)
 	if !ok {
 		return fmt.Errorf("expected *bool")
+	}
+	*out = r.v
+	return nil
+}
+
+type intRow struct{ v int }
+
+func (r intRow) Scan(dest ...any) error {
+	out, ok := dest[0].(*int)
+	if !ok {
+		return fmt.Errorf("expected *int")
 	}
 	*out = r.v
 	return nil

@@ -18,11 +18,16 @@ spec:
       labels:
         app.kubernetes.io/name: {{.Service.Name}}
         db.infrastructure.opendatahub.io/provider: {{.ProviderName}}
-{{- if .Postgres.InstanceHash}}
+{{- if or .Postgres.InstanceHash (and .TLS.Enabled .TLS.SecretHash) .ClientAuth.ConfigHash}}
       annotations:
+{{- if .Postgres.InstanceHash}}
         db.infrastructure.opendatahub.io/admin-secret-key: {{.Postgres.InstanceHash}}
+{{- end}}
 {{- if and .TLS.Enabled .TLS.SecretHash}}
         db.infrastructure.opendatahub.io/tls-secret-hash: {{.TLS.SecretHash}}
+{{- end}}
+{{- if .ClientAuth.ConfigHash}}
+        db.infrastructure.opendatahub.io/client-auth-config-hash: {{.ClientAuth.ConfigHash | printf "%q"}}
 {{- end}}
 {{- end}}
     spec:
@@ -43,9 +48,26 @@ spec:
             capabilities:
               drop:
                 - ALL
-{{- if .TLS.Enabled}}
           args:
+            - /bin/bash
+            - -ec
+            - |
+              version=$(postgres --version)
+              if [[ ! $version =~ PostgreSQL\)\ ([0-9]+) ]]; then
+                echo "Could not determine the PostgreSQL major version from: $version" >&2
+                exit 1
+              fi
+              # PostgreSQL 16 added include support in pg_hba.conf.
+              if (( BASH_REMATCH[1] >= {{.ClientAuthMinMajor}} )); then
+{{- if and .TLS.Enabled .ClientAuth.ConfigHash}}
+                set -- "$@" -c ssl_ca_file=/var/lib/pgsql/client-auth/ca.crt -c hba_file=/var/lib/pgsql/client-auth/pg_hba.conf
+{{- else}}
+                set -- "$@" -c hba_file=/var/lib/pgsql/password-auth/pg_hba.conf
+{{- end}}
+              fi
+              exec "$0" "$@"
             - run-postgresql
+{{- if .TLS.Enabled}}
             - -c
             - ssl=on
             - -c
@@ -110,6 +132,15 @@ spec:
               mountPath: /var/lib/pgsql/tls
               readOnly: true
 {{- end}}
+{{- if and .TLS.Enabled .ClientAuth.ConfigHash}}
+            - name: client-auth
+              mountPath: /var/lib/pgsql/client-auth
+              readOnly: true
+{{- else}}
+            - name: password-auth
+              mountPath: /var/lib/pgsql/password-auth
+              readOnly: true
+{{- end}}
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -117,9 +148,24 @@ spec:
         - name: initdb
           configMap:
             name: {{.InitDB.ConfigMapName}}
+            items:
+              - key: 00-init-extensions.sh
+                path: 00-init-extensions.sh
 {{- if .TLS.Enabled}}
         - name: tls
           secret:
             secretName: {{.TLS.SecretName}}
             defaultMode: 416
+{{- end}}
+{{- if and .TLS.Enabled .ClientAuth.ConfigHash}}
+        - name: client-auth
+          configMap:
+            name: {{.ClientAuth.ConfigMapName}}
+{{- else}}
+        - name: password-auth
+          configMap:
+            name: {{.InitDB.ConfigMapName}}
+            items:
+              - key: pg_hba.conf
+                path: pg_hba.conf
 {{- end}}

@@ -157,6 +157,93 @@ func TestDDL_ClearRolePassword(t *testing.T) {
 	}).Ping(ctx)).To(HaveOccurred())
 }
 
+func TestDDL_EnsureClientCertificateGroup(t *testing.T) {
+	g := NewWithT(t)
+	cfg := startPostgres(t)
+	ctx := t.Context()
+	pool := openPool(t, cfg)
+
+	g.Expect(postgres.EnsureClientCertificateGroup(ctx, pool)).To(Succeed())
+	g.Expect(postgres.EnsureClientCertificateGroup(ctx, pool)).To(Succeed())
+	t.Cleanup(func() { _ = postgres.DropRole(ctx, pool, postgres.ClientCertificateGroup) })
+
+	exists, err := postgres.RoleExists(ctx, pool, postgres.ClientCertificateGroup)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(exists).To(BeTrue())
+
+	row, err := pool.QueryRow(ctx,
+		"SELECT rolcanlogin FROM pg_roles WHERE rolname = $1",
+		postgres.ClientCertificateGroup,
+	)
+	g.Expect(err).NotTo(HaveOccurred())
+	var canLogin bool
+	g.Expect(row.Scan(&canLogin)).To(Succeed())
+	g.Expect(canLogin).To(BeFalse())
+}
+
+func TestDDL_GrantClientCertificateGroup(t *testing.T) {
+	g := NewWithT(t)
+	cfg := startPostgres(t)
+	ctx := t.Context()
+	pool := openPool(t, cfg)
+	role := "cert_group_member"
+
+	g.Expect(postgres.EnsureClientCertificateGroup(ctx, pool)).To(Succeed())
+	t.Cleanup(func() { _ = postgres.DropRole(ctx, pool, postgres.ClientCertificateGroup) })
+
+	g.Expect(postgres.EnsureCertLoginRole(ctx, pool, role)).To(Succeed())
+	t.Cleanup(func() { _ = postgres.DropRole(ctx, pool, role) })
+
+	g.Expect(postgres.GrantClientCertificateGroup(ctx, pool, role)).To(Succeed())
+	g.Expect(postgres.GrantClientCertificateGroup(ctx, pool, role)).To(Succeed())
+
+	for _, privilege := range []struct {
+		name string
+		want bool
+	}{
+		{name: "MEMBER", want: true},
+		{name: "USAGE", want: false},
+		{name: "SET", want: false},
+	} {
+		t.Run(privilege.name, func(t *testing.T) {
+			g := NewWithT(t)
+			row, err := pool.QueryRow(ctx,
+				"SELECT pg_has_role($1, $2, $3)",
+				role, postgres.ClientCertificateGroup, privilege.name,
+			)
+			g.Expect(err).NotTo(HaveOccurred())
+			var allowed bool
+			g.Expect(row.Scan(&allowed)).To(Succeed())
+			g.Expect(allowed).To(Equal(privilege.want))
+		})
+	}
+}
+
+func TestDDL_EnsureRole_DoesNotGrantClientCertificateGroup(t *testing.T) {
+	g := NewWithT(t)
+	cfg := startPostgres(t)
+	ctx := t.Context()
+	pool := openPool(t, cfg)
+	role := "password_not_in_cert_group"
+	pw, err := postgres.GeneratePassword(24)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	g.Expect(postgres.EnsureClientCertificateGroup(ctx, pool)).To(Succeed())
+	t.Cleanup(func() { _ = postgres.DropRole(ctx, pool, postgres.ClientCertificateGroup) })
+
+	g.Expect(postgres.EnsureRole(ctx, pool, role, pw)).To(Succeed())
+	t.Cleanup(func() { _ = postgres.DropRole(ctx, pool, role) })
+
+	row, err := pool.QueryRow(ctx,
+		"SELECT pg_has_role($1, $2, 'MEMBER')",
+		role, postgres.ClientCertificateGroup,
+	)
+	g.Expect(err).NotTo(HaveOccurred())
+	var isMember bool
+	g.Expect(row.Scan(&isMember)).To(Succeed())
+	g.Expect(isMember).To(BeFalse())
+}
+
 // TestDDL_ClaimCleanupDropsRoleWithOwnedObjects exercises the DatabaseClaim
 // cleanup sequence: a ReadWrite role that created objects cannot be dropped
 // until ownership is cleared, and after cleanup the role cannot log in.
