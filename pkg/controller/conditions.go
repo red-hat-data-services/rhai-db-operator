@@ -48,4 +48,5 @@ const (
 	ReasonCertManagerUnavailable                      = "CertManagerUnavailable"
 	ReasonCertificateNotReady                         = "CertificateNotReady"
 	ReasonCertificateInvalid                          = "CertificateInvalid"
+	ReasonClaimCleanupFailed                          = "ClaimCleanupFailed"
 )

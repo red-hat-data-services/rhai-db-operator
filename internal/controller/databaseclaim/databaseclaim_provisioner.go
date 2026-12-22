@@ -19,6 +19,7 @@ package databaseclaim
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"time"
 
@@ -154,6 +155,10 @@ func (p DatabaseProvisioner) Ensure(ctx context.Context) (*corev1.Secret, error)
 	}
 	if certMode {
 		if err := p.publishClientCertificateCredentials(ctx, secret, issuer, issuerObj, role, database); err != nil {
+			if _, held := errors.AsType[claimerrors.PublishedClientCertificateHeld](err); held {
+				secret.SetGroupVersionKind(gvk.Secret)
+				return secret, err
+			}
 			return nil, err
 		}
 	}
@@ -308,6 +313,12 @@ func (p DatabaseProvisioner) publishClientCertificateCredentials(
 		if p.verifyClientCertificateLogin(ctx, role, database, certPEM, keyPEM) != nil {
 			return err
 		}
+		if applyErr := dbcontroller.ApplyClientCertificateCredentials(
+			secret, p.ProviderConfig, role, certPEM, keyPEM, database, p.Claim.UID,
+		); applyErr != nil {
+			return applyErr
+		}
+		return claimerrors.PublishedClientCertificateHeld{Cause: err}
 	}
 	return dbcontroller.ApplyClientCertificateCredentials(secret, p.ProviderConfig, role, certPEM, keyPEM, database, p.Claim.UID)
 }

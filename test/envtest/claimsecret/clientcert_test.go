@@ -176,6 +176,7 @@ func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testin
 	})).To(Succeed())
 
 	secretKey := client.ObjectKey{Namespace: claimNS, Name: claimName}
+	secret := &corev1.Secret{}
 	g.Eventually(func(g Gomega) {
 		got := &infraApi.DatabaseClaim{}
 		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), got)).To(Succeed())
@@ -183,7 +184,6 @@ func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testin
 		g.Expect(provisioned).NotTo(BeNil())
 		g.Expect(provisioned.Status).To(Equal(metav1.ConditionTrue), "%s", provisioned.Message)
 
-		secret := &corev1.Secret{}
 		g.Expect(cli.Get(ctx, secretKey, secret)).To(Succeed())
 		g.Expect(secret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
 		g.Expect(string(secret.Data[postgres.SecretKeyUser])).To(Equal(role))
@@ -191,7 +191,77 @@ func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testin
 		g.Expect(secret.Data[postgres.SecretKeyCA]).To(Equal(serverCA))
 		g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
 		g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
+		g.Expect(dbcontroller.CredentialStampMatches(secret, current.UID, role)).To(BeTrue())
 	}).Should(Succeed(), "issuance Secret watch should publish the client certificate")
+
+	secretUID := secret.UID
+	originalStamp := secret.Annotations[dbcontroller.CredentialStampAnnotation]
+	issuanceKey := client.ObjectKey{
+		Namespace: operatorNS,
+		Name:      dbcontroller.ClientCertificateName(current.UID),
+	}
+	issuance := &corev1.Secret{}
+	g.Expect(cli.Get(ctx, issuanceKey, issuance)).To(Succeed())
+
+	// Issuance outage with a usable published pair: keep Provisioned=True, leave
+	// tls.crt/tls.key alone, and surface the blocker on the claim.
+	g.Expect(cli.Delete(ctx, issuance, client.Preconditions{UID: &issuance.UID})).To(Succeed())
+	g.Eventually(func(g Gomega) {
+		got := &infraApi.DatabaseClaim{}
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), got)).To(Succeed())
+		provisioned := conditions.FindStatusCondition(got, "Provisioned")
+		g.Expect(provisioned).NotTo(BeNil())
+		g.Expect(provisioned.Status).To(Equal(metav1.ConditionTrue), "%s", provisioned.Message)
+		g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonUserProvisioned))
+		g.Expect(provisioned.Message).To(ContainSubstring("still connect while issuance is blocked"))
+		g.Expect(provisioned.Message).To(ContainSubstring("client certificate is not ready"))
+
+		g.Expect(cli.Get(ctx, secretKey, secret)).To(Succeed())
+		g.Expect(secret.UID).To(Equal(secretUID))
+		g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
+		g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
+		g.Expect(secret.Annotations[dbcontroller.CredentialStampAnnotation]).To(Equal(originalStamp))
+	}).Should(Succeed(), "missing issuance should hold the published pair and show the blocker")
+
+	// Forced renewal: a replacement leaf from the same Issuer CA must land in
+	// the existing claim Secret (same UID) with a matching stamp.
+	renewedCert, renewedKey := leafSignedBy(t, role, clientCA, clientCAKey)
+	g.Expect(bytes.Equal(renewedCert, certPEM)).To(BeFalse(), "renewal fixture must mint a distinct leaf")
+
+	g.Expect(cli.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      issuanceKey.Name,
+			Namespace: issuanceKey.Namespace,
+			Labels: map[string]string{
+				resourcelabels.ManagedBy:      resourcelabels.ManagedByValue,
+				resourcelabels.ClaimNamespace: claimNS,
+			},
+			Annotations: map[string]string{
+				resourcelabels.ClaimName: claimName,
+			},
+		},
+		Data: map[string][]byte{
+			postgres.SecretKeyTLSCert: renewedCert,
+			postgres.SecretKeyTLSKey:  renewedKey,
+		},
+	})).To(Succeed())
+
+	g.Eventually(func(g Gomega) {
+		got := &infraApi.DatabaseClaim{}
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), got)).To(Succeed())
+		provisioned := conditions.FindStatusCondition(got, "Provisioned")
+		g.Expect(provisioned).NotTo(BeNil())
+		g.Expect(provisioned.Status).To(Equal(metav1.ConditionTrue), "%s", provisioned.Message)
+
+		g.Expect(cli.Get(ctx, secretKey, secret)).To(Succeed())
+		g.Expect(secret.UID).To(Equal(secretUID), "renewal must update the existing claim Secret")
+		g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(renewedCert))
+		g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(renewedKey))
+		g.Expect(secret.Annotations[dbcontroller.CredentialStampAnnotation]).NotTo(Equal(originalStamp))
+		g.Expect(dbcontroller.CredentialStampMatches(secret, current.UID, role)).To(BeTrue())
+		g.Expect(secret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
+		g.Expect(string(secret.Data[postgres.SecretKeySSLMode])).To(Equal(postgres.SSLModeVerifyFull))
+	}).Should(Succeed(), "issuance Secret renewal should replace tls.crt and tls.key in place")
 }
 
 func TestClientCertificateClaim_MissingIssuerIsDiagnosable(t *testing.T) {

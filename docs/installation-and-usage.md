@@ -201,7 +201,8 @@ oc get secret app-db -n my-app
 The Secret contains discrete PostgreSQL connection fields. See the [credential contract](../ARCHITECTURE.md#credential-contract)
 for field names and TLS behavior.
 For a runnable component example using a `SchemaClaim`, migrations, and handling
-credential changes, see [Adopt the database service in a component](component-adoption.md).
+credential renewals, issuance hold while a published pair still works, and claim
+deletion or retain behavior, see [Adopt the database service in a component](component-adoption.md#handle-credential-changes-and-removal).
 
 To use another provider, set `spec.provider.name` or `spec.provider.selector` on the claim.
 The same selection applies to `SchemaClaim`. Remove every DatabaseClaim and SchemaClaim —
@@ -233,10 +234,13 @@ certificates. If cert-manager uses the previous signer for a replacement, the
 operator requests another issuance.
 
 Watch `ClientCertificateIssuanceReady`, `ClientAuthReady`, and each affected
-claim's `Provisioned` condition. After its credential Secret updates, reload or
-restart each consumer that caches the old certificate and verify it can open a
-new connection. If a claim is still waiting, check its `cc-<claim UID>` Certificate
-and the provider's `<provider>-client-ca` Issuer in the operator namespace.
+claim's `Provisioned` condition. After its credential Secret updates in place
+(`tls.crt` and `tls.key` together), reload or restart each consumer that caches
+the old certificate and verify it can open a new connection. See
+[Handle credential changes and removal](component-adoption.md#handle-credential-changes-and-removal)
+for detection, hold, and deletion behavior. If a claim is still waiting, check
+its `cc-<claim UID>` Certificate and the provider's `<provider>-client-ca`
+Issuer in the operator namespace.
 To roll back while the original CA is still valid, restore its signing pair in
 the same Secret. The operator uses the same trust and reissuance sequence.
 

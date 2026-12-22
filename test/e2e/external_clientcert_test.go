@@ -165,6 +165,155 @@ func TestExternalClientCertificateClaimLifecycle(t *testing.T) {
 	runConsumer(t, ctx, cli, restCfg, namespace.Name, passwordClaim.Name, image, true)
 }
 
+func TestClientCertificateForcedRenewal(t *testing.T) {
+	requireCertManagerPresent(t)
+	adminNamespace, adminName := requireExternalAdminSecret(t,
+		"ODH_E2E_EXTERNAL_ADMIN_SECRET_NAMESPACE",
+		"ODH_E2E_EXTERNAL_ADMIN_SECRET_NAME",
+	)
+	operatorNamespace := os.Getenv("ODH_E2E_NAMESPACE")
+	if operatorNamespace == "" {
+		t.Fatal("ODH_E2E_NAMESPACE must name the operator namespace")
+	}
+
+	g := NewWithT(t)
+	restCfg, err := ctrl.GetConfig()
+	g.Expect(err).NotTo(HaveOccurred())
+	scheme, err := modulemanager.NewScheme()
+	g.Expect(err).NotTo(HaveOccurred())
+	cli, err := client.New(restCfg, client.Options{Scheme: scheme})
+	g.Expect(err).NotTo(HaveOccurred())
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	t.Cleanup(cancel)
+
+	ensureOperandCRDs(t, ctx, cli)
+
+	adminSecret := &corev1.Secret{}
+	g.Expect(cli.Get(ctx, client.ObjectKey{Namespace: adminNamespace, Name: adminName}, adminSecret)).To(Succeed())
+	g.Expect(adminSecret.Data[postgres.SecretKeyCA]).NotTo(BeEmpty())
+
+	issuerName := "e2e-forced-renewal-client-ca"
+	ensureExternalClientCAIssuer(t, ctx, cli, adminNamespace, operatorNamespace, issuerName)
+
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "odh-db-renew-"}}
+	g.Expect(cli.Create(ctx, namespace)).To(Succeed())
+	t.Cleanup(func() {
+		cleanupCtx, done := context.WithTimeout(context.Background(), time.Minute)
+		defer done()
+		if err := support.DeleteNamespace(cleanupCtx, cli, namespace.Name, namespace.UID); err != nil {
+			t.Errorf("cleaning consumer namespace: %v", err)
+		}
+	})
+
+	provider := &infraapi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "odh-db-e2e-renew-"},
+		Spec: infraapi.DatabaseProviderSpec{
+			Type: infraapi.ProviderTypeExternal,
+			External: &infraapi.ExternalProviderSpec{
+				ConnectionSecretRef: corev1.SecretReference{Namespace: adminNamespace, Name: adminName},
+				ClientAuth: &infraapi.ExternalProviderClientAuthSpec{
+					IssuerRef: infraapi.CertManagerIssuerRef{Name: issuerName},
+				},
+			},
+		},
+	}
+	g.Expect(cli.Create(ctx, provider)).To(Succeed())
+	t.Cleanup(func() {
+		deleteProviderAfterClaimsGone(t, cli, provider, namespace.Name)
+	})
+	g.Eventually(func(g Gomega) {
+		current := &infraapi.DatabaseProvider{}
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(provider), current)).To(Succeed())
+		condition := conditions.FindStatusCondition(current, "Reachable")
+		g.Expect(condition).NotTo(BeNil())
+		g.Expect(condition.Status).To(Equal(metav1.ConditionTrue), "%s", condition.Message)
+	}).WithTimeout(90*time.Second).Should(Succeed(), "external provider did not become reachable")
+
+	claim := createClientCertificateClaim(t, ctx, cli, namespace.Name, "renew-cert", provider.Name)
+	waitClaimProvisioned(t, ctx, cli, claim)
+	secret := waitClaimSecret(t, ctx, cli, namespace.Name, claim.Name)
+	g.Expect(secret.Data[postgres.SecretKeyTLSCert]).NotTo(BeEmpty())
+	g.Expect(secret.Data[postgres.SecretKeyTLSKey]).NotTo(BeEmpty())
+	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+	g.Expect(string(secret.Data[postgres.SecretKeyUser])).To(Equal(
+		dbcontroller.RoleNameForClientCertificate(claim.UID)))
+
+	image := envOrDefault("ODH_E2E_CONSUMER_IMAGE", "postgres:16")
+	verifyForcedClientCertificateRenewal(t, ctx, cli, restCfg, operatorNamespace, secret, image)
+}
+
+func TestClientCertificateRetainCleanup(t *testing.T) {
+	requireCertManagerPresent(t)
+	adminNamespace, adminName := requireExternalAdminSecret(t,
+		"ODH_E2E_EXTERNAL_ADMIN_SECRET_NAMESPACE",
+		"ODH_E2E_EXTERNAL_ADMIN_SECRET_NAME",
+	)
+	operatorNamespace := os.Getenv("ODH_E2E_NAMESPACE")
+	if operatorNamespace == "" {
+		t.Fatal("ODH_E2E_NAMESPACE must name the operator namespace")
+	}
+
+	g := NewWithT(t)
+	restCfg, err := ctrl.GetConfig()
+	g.Expect(err).NotTo(HaveOccurred())
+	scheme, err := modulemanager.NewScheme()
+	g.Expect(err).NotTo(HaveOccurred())
+	cli, err := client.New(restCfg, client.Options{Scheme: scheme})
+	g.Expect(err).NotTo(HaveOccurred())
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
+	t.Cleanup(cancel)
+
+	ensureOperandCRDs(t, ctx, cli)
+
+	adminSecret := &corev1.Secret{}
+	g.Expect(cli.Get(ctx, client.ObjectKey{Namespace: adminNamespace, Name: adminName}, adminSecret)).To(Succeed())
+	g.Expect(adminSecret.Data[postgres.SecretKeyCA]).NotTo(BeEmpty())
+
+	issuerName := "e2e-retain-cleanup-client-ca"
+	ensureExternalClientCAIssuer(t, ctx, cli, adminNamespace, operatorNamespace, issuerName)
+
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "odh-db-retain-"}}
+	g.Expect(cli.Create(ctx, namespace)).To(Succeed())
+	t.Cleanup(func() {
+		cleanupCtx, done := context.WithTimeout(context.Background(), time.Minute)
+		defer done()
+		if err := support.DeleteNamespace(cleanupCtx, cli, namespace.Name, namespace.UID); err != nil {
+			t.Errorf("cleaning consumer namespace: %v", err)
+		}
+	})
+
+	provider := &infraapi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "odh-db-e2e-retain-"},
+		Spec: infraapi.DatabaseProviderSpec{
+			Type: infraapi.ProviderTypeExternal,
+			External: &infraapi.ExternalProviderSpec{
+				ConnectionSecretRef: corev1.SecretReference{Namespace: adminNamespace, Name: adminName},
+				ClientAuth: &infraapi.ExternalProviderClientAuthSpec{
+					IssuerRef: infraapi.CertManagerIssuerRef{Name: issuerName},
+				},
+			},
+		},
+	}
+	g.Expect(cli.Create(ctx, provider)).To(Succeed())
+	t.Cleanup(func() {
+		deleteProviderAfterClaimsGone(t, cli, provider, namespace.Name)
+	})
+	g.Eventually(func(g Gomega) {
+		current := &infraapi.DatabaseProvider{}
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(provider), current)).To(Succeed())
+		condition := conditions.FindStatusCondition(current, "Reachable")
+		g.Expect(condition).NotTo(BeNil())
+		g.Expect(condition.Status).To(Equal(metav1.ConditionTrue), "%s", condition.Message)
+	}).WithTimeout(90*time.Second).Should(Succeed(), "external provider did not become reachable")
+
+	claim := createClientCertificateClaim(t, ctx, cli, namespace.Name, "retain-cert", provider.Name)
+	waitClaimProvisioned(t, ctx, cli, claim)
+	secret := waitClaimSecret(t, ctx, cli, namespace.Name, claim.Name)
+	image := envOrDefault("ODH_E2E_CONSUMER_IMAGE", "postgres:16")
+	verifyClientCertificateRetainCleanup(t, ctx, cli, restCfg, claim, secret,
+		adminNamespace, adminName, operatorNamespace, image, true)
+}
+
 // TestExternalClientCertificateMissingAdminCA proves AT2 on Kind: a
 // ClientCertificate claim against the plaintext External admin Secret (no
 // ca.crt) stays Provisioned=False with ClientCertificateTLSNotReady.

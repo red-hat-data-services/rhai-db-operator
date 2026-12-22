@@ -698,47 +698,134 @@ func TestEnsure_ClientCertificateReportsIssuerBlocker(t *testing.T) {
 }
 
 func TestEnsure_ClientCertificateKeepsPreviousPair(t *testing.T) {
-	g := NewWithT(t)
-	claim := clientCertClaim()
-	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
-	caCert, caKey := clientCA(t)
-	certPEM, keyPEM := tlsPairSignedBy(t, role, caCert, caKey)
-	issuer, caSecret := clientCAIssuerWithSecret(t, caCert)
-	existing := credentialsSecretOwnedBy(t, claim.Name, claim.Namespace, claim)
-	oldCfg := tlsReadyConfig(t)
-	oldCfg.Host = "old-host.example"
-	g.Expect(dbcontroller.ApplyClientCertificateCredentials(
-		existing, oldCfg, role, certPEM, keyPEM, "analytics", claim.UID)).To(Succeed())
-	existing.Data[postgres.SecretKeyPassword] = []byte("stale-password")
-	existing.Data[postgres.SecretKeySSLMode] = []byte(postgres.SSLModeDisable)
-	pg := &trackingClient{
-		cfg:       tlsReadyConfig(t),
-		databases: map[string]bool{"analytics": true},
-		roles:     map[string]bool{role: true},
+	for _, tc := range []struct {
+		name        string
+		issuance    func(t *testing.T, claim *infraApi.DatabaseClaim, role string, caCert []byte, caKey *rsa.PrivateKey) *corev1.Secret
+		wantCause   error
+		causeDetail string
+	}{
+		{
+			name:      "missing issuance Secret",
+			wantCause: claimerrors.CertificateNotReady{},
+		},
+		{
+			name: "empty issuance Secret",
+			issuance: func(t *testing.T, claim *infraApi.DatabaseClaim, _ string, _ []byte, _ *rsa.PrivateKey) *corev1.Secret {
+				t.Helper()
+				return &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      dbcontroller.ClientCertificateName(claim.UID),
+						Namespace: moduleconfig.DefaultOperatorNS,
+					},
+					Data: map[string][]byte{
+						postgres.SecretKeyTLSCert: {},
+						postgres.SecretKeyTLSKey:  {},
+					},
+				}
+			},
+			wantCause: claimerrors.CertificateNotReady{},
+		},
+		{
+			name: "mismatched issuance key",
+			issuance: func(t *testing.T, claim *infraApi.DatabaseClaim, role string, caCert []byte, caKey *rsa.PrivateKey) *corev1.Secret {
+				t.Helper()
+				certPEM, _ := tlsPairSignedBy(t, role, caCert, caKey)
+				_, otherKey := tlsPairSignedBy(t, role, caCert, caKey)
+				return &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      dbcontroller.ClientCertificateName(claim.UID),
+						Namespace: moduleconfig.DefaultOperatorNS,
+					},
+					Data: map[string][]byte{
+						postgres.SecretKeyTLSCert: certPEM,
+						postgres.SecretKeyTLSKey:  otherKey,
+					},
+				}
+			},
+			wantCause:   claimerrors.CertificateInvalid{},
+			causeDetail: "tls.crt and tls.key are not a matching pair",
+		},
+		{
+			name: "wrong issuance CN",
+			issuance: func(t *testing.T, claim *infraApi.DatabaseClaim, _ string, caCert []byte, caKey *rsa.PrivateKey) *corev1.Secret {
+				t.Helper()
+				certPEM, keyPEM := tlsPairSignedBy(t, "other-role", caCert, caKey)
+				return &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      dbcontroller.ClientCertificateName(claim.UID),
+						Namespace: moduleconfig.DefaultOperatorNS,
+					},
+					Data: map[string][]byte{
+						postgres.SecretKeyTLSCert: certPEM,
+						postgres.SecretKeyTLSKey:  keyPEM,
+					},
+				}
+			},
+			wantCause:   claimerrors.CertificateInvalid{},
+			causeDetail: "certificate commonName does not match the claim role",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			claim := clientCertClaim()
+			role := dbcontroller.RoleNameForClientCertificate(claim.UID)
+			caCert, caKey := clientCA(t)
+			certPEM, keyPEM := tlsPairSignedBy(t, role, caCert, caKey)
+			issuer, caSecret := clientCAIssuerWithSecret(t, caCert)
+			existing := credentialsSecretOwnedBy(t, claim.Name, claim.Namespace, claim)
+			oldCfg := tlsReadyConfig(t)
+			oldCfg.Host = "old-host.example"
+			g.Expect(dbcontroller.ApplyClientCertificateCredentials(
+				existing, oldCfg, role, certPEM, keyPEM, "analytics", claim.UID)).To(Succeed())
+			existing.Data[postgres.SecretKeyPassword] = []byte("stale-password")
+			existing.Data[postgres.SecretKeySSLMode] = []byte(postgres.SSLModeDisable)
+			objs := []client.Object{existing, issuer, caSecret}
+			if tc.issuance != nil {
+				objs = append(objs, tc.issuance(t, claim, role, caCert, caKey))
+			}
+			pg := &trackingClient{
+				cfg:       tlsReadyConfig(t),
+				databases: map[string]bool{"analytics": true},
+				roles:     map[string]bool{role: true},
+			}
+			newCfg := tlsReadyConfig(t)
+			newCfg.Host = "new-host.example"
+
+			secret, err := databaseclaim.DatabaseProvisioner{
+				Client:            fakeClient(t, objs...),
+				Claim:             claim,
+				Provider:          externalClientAuthProvider(),
+				Postgres:          pg,
+				ProviderConfig:    newCfg,
+				ClientFactory:     testDBClientFactory(pg),
+				OperatorNamespace: moduleconfig.DefaultOperatorNS,
+			}.Ensure(context.Background())
+
+			held, ok := errors.AsType[claimerrors.PublishedClientCertificateHeld](err)
+			g.Expect(ok).To(BeTrue(), "expected held error, got %v", err)
+			switch tc.wantCause.(type) {
+			case claimerrors.CertificateNotReady:
+				_, ok = errors.AsType[claimerrors.CertificateNotReady](held.Unwrap())
+			case claimerrors.CertificateInvalid:
+				_, ok = errors.AsType[claimerrors.CertificateInvalid](held.Unwrap())
+			default:
+				ok = false
+			}
+			g.Expect(ok).To(BeTrue(), "unexpected hold cause %T: %v", held.Unwrap(), held.Unwrap())
+			if tc.causeDetail != "" {
+				g.Expect(held.Unwrap().Error()).To(ContainSubstring(tc.causeDetail))
+			}
+			// Login already exists: no CREATE LOGIN, but the group and GRANT still run.
+			g.Expect(pg.createdRoles).To(Equal([]string{postgres.ClientCertificateGroup}))
+			g.Expect(pg.execSQLs).To(ContainElement(clientCertificateGroupGrantSQL(role)))
+			g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
+			g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
+			g.Expect(string(secret.Data[postgres.SecretKeyHost])).To(Equal("new-host.example"))
+			g.Expect(string(secret.Data[postgres.SecretKeyCA])).To(Equal(newCfg.SSLRootCert))
+			g.Expect(string(secret.Data[postgres.SecretKeySSLMode])).To(Equal(postgres.SSLModeVerifyFull))
+			g.Expect(secret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
+		})
 	}
-	newCfg := tlsReadyConfig(t)
-	newCfg.Host = "new-host.example"
-
-	secret, err := databaseclaim.DatabaseProvisioner{
-		Client:            fakeClient(t, existing, issuer, caSecret),
-		Claim:             claim,
-		Provider:          externalClientAuthProvider(),
-		Postgres:          pg,
-		ProviderConfig:    newCfg,
-		ClientFactory:     testDBClientFactory(pg),
-		OperatorNamespace: moduleconfig.DefaultOperatorNS,
-	}.Ensure(context.Background())
-
-	g.Expect(err).NotTo(HaveOccurred())
-	// Login already exists: no CREATE LOGIN, but the group and GRANT still run.
-	g.Expect(pg.createdRoles).To(Equal([]string{postgres.ClientCertificateGroup}))
-	g.Expect(pg.execSQLs).To(ContainElement(clientCertificateGroupGrantSQL(role)))
-	g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
-	g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
-	g.Expect(string(secret.Data[postgres.SecretKeyHost])).To(Equal("new-host.example"))
-	g.Expect(string(secret.Data[postgres.SecretKeyCA])).To(Equal(newCfg.SSLRootCert))
-	g.Expect(string(secret.Data[postgres.SecretKeySSLMode])).To(Equal(postgres.SSLModeVerifyFull))
-	g.Expect(secret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
 }
 
 func TestEnsure_ClientCertificateRejectsPairFromPreviousIssuer(t *testing.T) {
@@ -917,7 +1004,9 @@ func TestEnsure_ClientCertificateChecksPublishedPairWhenReplacementIsRejected(t 
 
 			g.Expect(attempts).To(Equal([]string{"candidate", "published"}))
 			if tc.publishedUsable {
-				g.Expect(err).NotTo(HaveOccurred())
+				held, ok := errors.AsType[claimerrors.PublishedClientCertificateHeld](err)
+				g.Expect(ok).To(BeTrue(), "expected held error, got %v", err)
+				g.Expect(held.Unwrap()).To(MatchError(claimerrors.ClientCertificateLoginFailed{Cause: rejected}))
 				g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(publishedCert))
 				g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(publishedKey))
 				return

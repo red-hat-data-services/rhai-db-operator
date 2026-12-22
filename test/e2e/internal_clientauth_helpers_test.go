@@ -25,6 +25,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"maps"
 	"math/big"
 	"slices"
 	"testing"
@@ -36,9 +37,12 @@ import (
 	dbcontroller "github.com/opendatahub-io/opendatahub-db-operator/pkg/controller"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
 	pginstance "github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres/instance"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/gvk"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -98,9 +102,119 @@ test "$result" = 42
 	foreign := untrustedClientCertificate(t, password.Namespace, string(cert.Data[postgres.SecretKeyUser]))
 	g.Expect(cli.Create(ctx, foreign)).To(Succeed())
 	runPod(t, ctx, cli, restCfg, certificateLoginPod(cert, other.Name, foreign.Name, image))
+	t.Run("force-leaf-renewal", func(t *testing.T) {
+		verifyForcedClientCertificateRenewal(t, ctx, cli, restCfg, operatorNamespace, cert, image)
+	})
+	t.Run("retain-cleanup", func(t *testing.T) {
+		cleanupClaim, cleanupSecret := createProvisionedInternalCertificateClaim(t, ctx, cli, provider.Name, password.Namespace)
+		adminSecret := &corev1.Secret{}
+		g.Expect(cli.Get(ctx, client.ObjectKey{
+			Namespace: operatorNamespace,
+			Name:      dbcontroller.InternalAdminSecretName(provider.Name),
+		}, adminSecret)).To(Succeed())
+		adminCopy := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "retain-cleanup-admin-", Namespace: password.Namespace},
+			Type:       adminSecret.Type,
+			Data:       adminSecret.Data,
+		}
+		g.Expect(cli.Create(ctx, adminCopy)).To(Succeed())
+		t.Cleanup(func() {
+			cleanupCtx, done := context.WithTimeout(context.Background(), 30*time.Second)
+			defer done()
+			_ = cli.Delete(cleanupCtx, adminCopy)
+		})
+		verifyClientCertificateRetainCleanup(t, ctx, cli, restCfg, cleanupClaim, cleanupSecret,
+			adminCopy.Namespace, adminCopy.Name, operatorNamespace, image, true)
+	})
 	t.Run("replace-client-ca", func(t *testing.T) {
 		verifyInternalClientCARotation(t, ctx, cli, restCfg, provider.Name, operatorNamespace, image, cert, other, foreign.Name)
 	})
+}
+
+func verifyForcedClientCertificateRenewal(
+	t *testing.T,
+	ctx context.Context,
+	cli client.Client,
+	restCfg *rest.Config,
+	operatorNamespace string,
+	claimSecret *corev1.Secret,
+	image string,
+) {
+	t.Helper()
+	g := NewWithT(t)
+
+	claim := &infraApi.DatabaseClaim{}
+	g.Expect(cli.Get(ctx, client.ObjectKey{Namespace: claimSecret.Namespace, Name: claimSecret.Name}, claim)).To(Succeed())
+	g.Expect(claim.UID).NotTo(BeEmpty())
+
+	previous := &corev1.Secret{}
+	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claimSecret), previous)).To(Succeed())
+	previousUID := previous.UID
+	previousCert := append([]byte(nil), previous.Data[postgres.SecretKeyTLSCert]...)
+	previousKey := append([]byte(nil), previous.Data[postgres.SecretKeyTLSKey]...)
+	g.Expect(previousCert).NotTo(BeEmpty())
+	g.Expect(previousKey).NotTo(BeEmpty())
+
+	issuanceKey := client.ObjectKey{
+		Namespace: operatorNamespace,
+		Name:      dbcontroller.ClientCertificateName(claim.UID),
+	}
+	issuance := &corev1.Secret{}
+	g.Expect(cli.Get(ctx, issuanceKey, issuance)).To(Succeed())
+	g.Expect(cli.Delete(ctx, issuance, client.Preconditions{UID: &issuance.UID})).To(Succeed())
+
+	renewed := &corev1.Secret{}
+	g.Eventually(func(g Gomega) {
+		g.Expect(cli.Get(ctx, issuanceKey, issuance)).To(Succeed())
+		g.Expect(issuance.Data[postgres.SecretKeyTLSCert]).NotTo(BeEmpty())
+		g.Expect(issuance.Data[postgres.SecretKeyTLSKey]).NotTo(BeEmpty())
+		g.Expect(bytes.Equal(issuance.Data[postgres.SecretKeyTLSCert], previousCert)).To(BeFalse(),
+			"cert-manager must issue a replacement leaf")
+
+		current := &infraApi.DatabaseClaim{}
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), current)).To(Succeed())
+		ready := conditions.FindStatusCondition(current, dbcontroller.ConditionProvisioned)
+		g.Expect(ready).NotTo(BeNil())
+		g.Expect(ready.Status).To(Equal(metav1.ConditionTrue), "%s", ready.Message)
+
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claimSecret), renewed)).To(Succeed())
+		g.Expect(renewed.UID).To(Equal(previousUID), "renewal must keep the existing claim Secret")
+		g.Expect(bytes.Equal(renewed.Data[postgres.SecretKeyTLSCert], previousCert)).To(BeFalse())
+		g.Expect(bytes.Equal(renewed.Data[postgres.SecretKeyTLSKey], previousKey)).To(BeFalse())
+		g.Expect(bytes.Equal(renewed.Data[postgres.SecretKeyTLSCert], issuance.Data[postgres.SecretKeyTLSCert])).To(BeTrue())
+		g.Expect(bytes.Equal(renewed.Data[postgres.SecretKeyTLSKey], issuance.Data[postgres.SecretKeyTLSKey])).To(BeTrue())
+		g.Expect(dbcontroller.CredentialStampMatches(renewed, claim.UID, string(previous.Data[postgres.SecretKeyUser]))).To(BeTrue())
+	}).WithTimeout(2 * time.Minute).WithPolling(time.Second).Should(Succeed())
+
+	runPod(t, ctx, cli, restCfg, renewedCertificateConnectPod(renewed, image))
+}
+
+// renewedCertificateConnectPod mounts the claim Secret and proves a new
+// session can authenticate with the replacement leaf.
+func renewedCertificateConnectPod(cert *corev1.Secret, image string) *corev1.Pod {
+	pod := consumerPod(cert.Namespace, cert.Name, image, true)
+	pod.Name = ""
+	pod.GenerateName = "verify-renewed-certificate-"
+	container := &pod.Spec.Containers[0]
+	container.Command = []string{consumerShell, shellExitOnError, `
+export PGHOST="$DB_HOST" PGPORT="$DB_PORT" PGDATABASE="$DB_NAME" PGUSER="$DB_USER"
+export PGSSLMODE="$DB_SSLMODE" PGSSLROOTCERT=/etc/db-trust/ca.crt PGCONNECT_TIMEOUT=10
+export PGSSLCERT=/etc/db-client/tls.crt PGSSLKEY=/etc/db-client/tls.key
+result=$(psql -X -w -At -c 'SELECT current_user')
+test "$result" = "$DB_USER"
+`}
+	container.Env = slices.DeleteFunc(container.Env, func(env corev1.EnvVar) bool { return env.Name == "DB_PASSWORD" })
+	mode := int32(0o600)
+	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: "client", VolumeSource: corev1.VolumeSource{
+		Secret: &corev1.SecretVolumeSource{SecretName: cert.Name, DefaultMode: &mode, Items: []corev1.KeyToPath{
+			{Key: postgres.SecretKeyTLSCert, Path: postgres.SecretKeyTLSCert},
+			{Key: postgres.SecretKeyTLSKey, Path: postgres.SecretKeyTLSKey},
+		}},
+	}})
+	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
+		Name: "client", MountPath: "/etc/db-client", ReadOnly: true,
+	})
+	return pod
 }
 
 func verifyInternalClientCARotation(t *testing.T, ctx context.Context, cli client.Client, restCfg *rest.Config,
@@ -150,6 +264,14 @@ func provisionInternalCertificateClaim(
 	t *testing.T, ctx context.Context, cli client.Client, providerName, namespace string,
 ) *corev1.Secret {
 	t.Helper()
+	_, secret := createProvisionedInternalCertificateClaim(t, ctx, cli, providerName, namespace)
+	return secret
+}
+
+func createProvisionedInternalCertificateClaim(
+	t *testing.T, ctx context.Context, cli client.Client, providerName, namespace string,
+) (*infraApi.DatabaseClaim, *corev1.Secret) {
+	t.Helper()
 	g := NewWithT(t)
 	claim := &infraApi.DatabaseClaim{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, GenerateName: "cert-login-"},
@@ -173,11 +295,168 @@ func provisionInternalCertificateClaim(
 		ready := conditions.FindStatusCondition(current, dbcontroller.ConditionProvisioned)
 		g.Expect(ready).NotTo(BeNil())
 		g.Expect(ready.Status).To(Equal(metav1.ConditionTrue), "%s", ready.Message)
+		*claim = *current
 		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), secret)).To(Succeed())
 	}).WithTimeout(3 * time.Minute).Should(Succeed())
 	g.Expect(secret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
 	g.Expect(string(secret.Data[postgres.SecretKeySSLMode])).To(Equal(postgres.SSLModeVerifyFull))
-	return secret
+	return claim, secret
+}
+
+// verifyClientCertificateRetainCleanup deletes a provisioned ClientCertificate
+// claim and proves access is removed while Retain keeps the table.
+func verifyClientCertificateRetainCleanup(
+	t *testing.T,
+	ctx context.Context,
+	cli client.Client,
+	restCfg *rest.Config,
+	claim *infraApi.DatabaseClaim,
+	claimSecret *corev1.Secret,
+	adminNamespace, adminSecretName, operatorNamespace, image string,
+	adminUsesCA bool,
+) {
+	t.Helper()
+	g := NewWithT(t)
+
+	role := string(claimSecret.Data[postgres.SecretKeyUser])
+	database := string(claimSecret.Data[postgres.SecretKeyDatabase])
+	g.Expect(role).NotTo(BeEmpty())
+	g.Expect(database).NotTo(BeEmpty())
+
+	adminSecret := &corev1.Secret{}
+	g.Expect(cli.Get(ctx, client.ObjectKey{Namespace: adminNamespace, Name: adminSecretName}, adminSecret)).To(Succeed())
+	adminSSLMode := string(adminSecret.Data[postgres.SecretKeySSLMode])
+	if adminSSLMode == "" {
+		adminSSLMode = postgres.SSLModeVerifyFull
+	}
+	createAdminContractTable(t, ctx, cli, restCfg, adminNamespace, adminSecretName,
+		database, role, adminSSLMode, image, adminUsesCA)
+	runCertConsumer(t, ctx, cli, restCfg, claimSecret.Namespace, claimSecret.Name, image)
+
+	retained := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: "retained-client-cert-",
+			Namespace:    claimSecret.Namespace,
+		},
+		Type: claimSecret.Type,
+		Data: maps.Clone(claimSecret.Data),
+	}
+	g.Expect(cli.Create(ctx, retained)).To(Succeed())
+	t.Cleanup(func() {
+		cleanupCtx, done := context.WithTimeout(context.Background(), 30*time.Second)
+		defer done()
+		_ = cli.Delete(cleanupCtx, retained)
+	})
+
+	certificateName := dbcontroller.ClientCertificateName(claim.UID)
+	g.Expect(cli.Delete(ctx, claim, client.Preconditions{UID: &claim.UID})).To(Succeed())
+	g.Eventually(func(g Gomega) {
+		current := &infraApi.DatabaseClaim{}
+		err := cli.Get(ctx, client.ObjectKeyFromObject(claim), current)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "claim still exists: %v", err)
+	}).WithTimeout(2 * time.Minute).Should(Succeed())
+
+	g.Eventually(func(g Gomega) {
+		secret := &corev1.Secret{}
+		err := cli.Get(ctx, client.ObjectKeyFromObject(claimSecret), secret)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "claim Secret still exists: %v", err)
+	}).WithTimeout(time.Minute).Should(Succeed())
+
+	issued := &unstructured.Unstructured{}
+	issued.SetGroupVersionKind(gvk.CertManagerCertificate)
+	g.Eventually(func(g Gomega) {
+		err := cli.Get(ctx, client.ObjectKey{Namespace: operatorNamespace, Name: certificateName}, issued)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "Certificate still exists: %v", err)
+	}).WithTimeout(time.Minute).Should(Succeed())
+	issuance := &corev1.Secret{}
+	g.Eventually(func(g Gomega) {
+		err := cli.Get(ctx, client.ObjectKey{Namespace: operatorNamespace, Name: certificateName}, issuance)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "issuance Secret still exists: %v", err)
+	}).WithTimeout(time.Minute).Should(Succeed())
+
+	runPod(t, ctx, cli, restCfg, adminSQLPod(adminNamespace, adminSecretName, image, adminUsesCA, `
+export PGPASSWORD="$DB_PASSWORD" PGSSLMODE="$DB_SSLMODE"
+if [ -n "${DB_SSLMODE:-}" ] && [ "$DB_SSLMODE" != "disable" ]; then
+  export PGSSLROOTCERT=/etc/db-trust/ca.crt
+fi
+role_sql=$(printf "%s" "$CLAIM_ROLE" | sed "s/'/''/g")
+result=$(psql -X -w -At -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
+  -c "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role_sql}') THEN 'present' ELSE 'absent' END")
+test "$result" = "absent"
+`, map[string]string{
+		"DB_NAME":    database,
+		"DB_SSLMODE": adminSSLMode,
+		"CLAIM_ROLE": role,
+	}))
+
+	runPod(t, ctx, cli, restCfg, retainedCertificateRejectPod(retained, image))
+
+	runPod(t, ctx, cli, restCfg, adminSQLPod(adminNamespace, adminSecretName, image, adminUsesCA, `
+export PGPASSWORD="$DB_PASSWORD" PGSSLMODE="$DB_SSLMODE"
+if [ -n "${DB_SSLMODE:-}" ] && [ "$DB_SSLMODE" != "disable" ]; then
+  export PGSSLROOTCERT=/etc/db-trust/ca.crt
+fi
+result=$(psql -X -w -At -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -c "SELECT value FROM public.claim_contract_test WHERE value = 42 LIMIT 1")
+test "$result" = "42"
+`, map[string]string{
+		"DB_NAME":    database,
+		"DB_SSLMODE": adminSSLMode,
+	}))
+}
+
+func retainedCertificateRejectPod(cert *corev1.Secret, image string) *corev1.Pod {
+	pod := certConsumerPod(cert.Namespace, cert.Name, image, retainedCertificateRejectScript)
+	pod.Name = ""
+	pod.GenerateName = "reject-retained-certificate-"
+	return pod
+}
+
+const retainedCertificateRejectScript = `
+set -eu
+escape_conninfo() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g"
+}
+connection="host='$(escape_conninfo "$DB_HOST")'"
+connection="$connection port='$(escape_conninfo "$DB_PORT")'"
+connection="$connection user='$(escape_conninfo "$DB_USER")'"
+connection="$connection dbname='$(escape_conninfo "$DB_NAME")'"
+connection="$connection sslmode='verify-full'"
+connection="$connection sslrootcert='/etc/db-trust/ca.crt'"
+connection="$connection sslcert='/etc/db-trust/tls.crt'"
+connection="$connection sslkey='/etc/db-trust/tls.key'"
+set +e
+err=$(psql -X -qAt -v ON_ERROR_STOP=1 "$connection" -c 'SELECT 1' 2>&1)
+status=$?
+set -e
+test "$status" -ne 0
+printf '%s\n' "$err"
+`
+
+func adminSQLPod(
+	namespace, secretName, image string,
+	withCA bool,
+	script string,
+	env map[string]string,
+) *corev1.Pod {
+	pod := consumerPod(namespace, secretName, image, withCA)
+	pod.Name = ""
+	pod.GenerateName = "admin-sql-"
+	pod.Spec.Containers[0].Command = []string{consumerShell, shellExitOnError, script}
+	for name, value := range env {
+		found := false
+		for i := range pod.Spec.Containers[0].Env {
+			if pod.Spec.Containers[0].Env[i].Name == name {
+				pod.Spec.Containers[0].Env[i].Value = value
+				pod.Spec.Containers[0].Env[i].ValueFrom = nil
+				found = true
+				break
+			}
+		}
+		if !found {
+			pod.Spec.Containers[0].Env = append(pod.Spec.Containers[0].Env, corev1.EnvVar{Name: name, Value: value})
+		}
+	}
+	return pod
 }
 
 func certificateLoginPod(cert *corev1.Secret, otherSecret, foreignSecret, image string) *corev1.Pod {

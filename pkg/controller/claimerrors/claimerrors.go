@@ -251,3 +251,20 @@ func (e ClientCertificateLoginFailed) Error() string {
 }
 
 func (e ClientCertificateLoginFailed) Unwrap() error { return e.Cause }
+
+// PublishedClientCertificateHeld is returned when a new issuance pair cannot be
+// published but the already-mounted claim Secret still has a usable
+// tls.crt/tls.key pair. Callers keep Provisioned=True, leave that pair in
+// place, and surface Cause on the claim so renewal blockers are visible.
+type PublishedClientCertificateHeld struct {
+	Cause error
+}
+
+func (e PublishedClientCertificateHeld) Error() string {
+	if e.Cause == nil {
+		return "published client certificate held while issuance is blocked"
+	}
+	return "published client certificate held while issuance is blocked: " + e.Cause.Error()
+}
+
+func (e PublishedClientCertificateHeld) Unwrap() error { return e.Cause }

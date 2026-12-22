@@ -1,6 +1,10 @@
 # Include local overrides if present (gitignored).
 -include local.mk
 
+# Manifest lint profiles (kube-linter); plain include so a missing registry
+# fails the build loudly instead of linting nothing.
+include hack/lint-manifests.mk
+
 # Image URL to use for all building/pushing image targets.
 IMG ?= quay.io/opendatahub/odh-db-operator:latest
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.

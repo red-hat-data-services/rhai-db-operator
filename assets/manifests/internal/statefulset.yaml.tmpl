@@ -3,6 +3,11 @@ kind: StatefulSet
 metadata:
   name: {{.Service.Name}}
   namespace: {{.Namespace}}
+  annotations:
+    ignore-check.kube-linter.io/read-secret-from-env-var: "expected - the image entrypoint requires secretKeyRef env vars"
+    ignore-check.kube-linter.io/no-read-only-root-fs: "expected - PostgreSQL requires a writable root filesystem"
+    ignore-check.kube-linter.io/unset-cpu-requirements: "provider-configured sizing; default pending"
+    ignore-check.kube-linter.io/unset-memory-requirements: "provider-configured sizing; default pending"
   labels:
     app.kubernetes.io/name: {{.Service.Name}}
     app.kubernetes.io/component: databaseprovider

@@ -182,20 +182,39 @@ password Job.
 
 ## Handle credential changes and removal
 
-If a claim Secret is lost, reconciliation can recreate it with a different
-password. A long-running component must reload changed Secret data and replace
-its connection pool, or restart its Pods to read the new credentials. Values
-loaded into environment variables at Pod creation do not update in that Pod.
-The operator does not provide scheduled or user-triggered credential rotation.
+Watch the claim Secret in place. The Secret name does not change when
+credentials rotate. Detect updates with `resourceVersion` or changed mounted
+files. Values loaded into environment variables at Pod creation do not update
+in that Pod; reload the connection pool or restart Pods so new sessions read
+the current Secret.
+
+If a password claim Secret is lost, reconciliation can recreate it with a
+different password. For ClientCertificate `DatabaseClaim`s, cert-manager renews
+the leaf on the Certificate's schedule and the operator writes the new
+`tls.crt` and `tls.key` together into the same Secret. There is no
+user-triggered rotation API. Open new connections after a renewal; existing
+sessions keep the previous leaf until they close.
+
+`Provisioned=True` with a message that published credentials still connect
+while issuance is blocked means the mounted pair should still work. Treat that
+as a renewal or signer problem to investigate, not as a signal to tear down
+the component's connections.
 
 Keep the claim's bound `DatabaseProvider` available until the claim is deleted.
-Then the operator can remove the PostgreSQL role and credentials Secret. If the
-provider is missing, cleanup removes the Secret but cannot revoke or drop the
-role or delete claim data, even with `deletionPolicy: Delete`. Previously issued
-credentials and active sessions may retain access while PostgreSQL is reachable.
-An administrator must disable login, terminate active sessions, and drop the
-orphaned role; if `Delete` was requested, also remove the eligible schema or
-named database.
+Then the operator removes the PostgreSQL role, stops client-certificate
+issuance, and deletes the credentials Secret. New connections with the old
+credentials fail after successful cleanup. If the provider is missing, cleanup
+removes the Secret but cannot revoke or drop the role or delete claim data,
+even with `deletionPolicy: Delete`. Previously issued credentials and active
+sessions may retain access while PostgreSQL is reachable. An administrator
+must disable login, terminate active sessions, and drop the orphaned role; if
+`Delete` was requested, also remove the eligible schema or named database.
+
+If a deleting claim stays Terminating with `Provisioned=False` and
+`Reason=ClaimCleanupFailed`, PostgreSQL or RBAC cleanup did not finish. Keep
+the claim until an administrator resolves the reported error (typically drop
+the role on an External provider); the finalizer remains until cleanup
+succeeds.
 
 Claim data is retained by default. Set `spec.deletionPolicy: Delete` only when
 the component intends the operator to delete its eligible schema or named
