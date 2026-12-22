@@ -4,6 +4,9 @@ metadata:
   labels:
     app.kubernetes.io/name: opendatahub-db-operator
   name: manager-rolebinding
+  annotations:
+    ignore-check.kube-linter.io/access-to-secrets: "expected - the operator writes claim connection Secrets"
+    ignore-check.kube-linter.io/access-to-create-pods: "expected - the operator provisions the Internal PostgreSQL StatefulSet"
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole

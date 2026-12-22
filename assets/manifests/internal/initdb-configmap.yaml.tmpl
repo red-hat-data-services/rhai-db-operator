@@ -8,6 +8,8 @@ metadata:
     app.kubernetes.io/component: databaseprovider
     db.infrastructure.opendatahub.io/provider: {{.ProviderName}}
 data:
+  pg_hba.conf: |
+{{ .PasswordAuthHBA | indent 4 }}
   00-init-extensions.sh: |
     #!/usr/bin/env bash
     set -euo pipefail

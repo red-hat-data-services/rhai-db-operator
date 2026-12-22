@@ -10,6 +10,14 @@ kind: Deployment
 metadata:
   name: operator
   namespace: system
+  # kube-linter classification (RHAI-138225). Suppresses mutable-tag for this
+  # Deployment only — the check stays armed for every other object, so any
+  # other moving tag fails the lint lanes. The manager image must track the
+  # push PipelineRun's :odh-stable output-image; the ODH operator pins a
+  # digest at install time. Re-arm: pin config/manager/kustomization.yaml to
+  # a digest and delete this annotation.
+  annotations:
+    ignore-check.kube-linter.io/mutable-tag: "expected - the manager image uses the odh-stable channel tag; the ODH operator pins a digest at install time"
   labels:
     app.kubernetes.io/name: opendatahub-db-operator
 spec:

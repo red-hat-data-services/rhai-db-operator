@@ -17,14 +17,20 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"maps"
+	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -41,9 +47,15 @@ import (
 // DatabaseClaim should request from, and the namespace where that Certificate
 // is created.
 type ClientCertificateIssuer struct {
-	Namespace string
-	IssuerRef infraApi.CertManagerIssuerRef
+	Namespace  string
+	IssuerRef  infraApi.CertManagerIssuerRef
+	CARevision string
+	CAAttempt  string
 }
+
+// InternalClientCARevisionAnnotation identifies the active signing CA on the
+// provider's public trust ConfigMap.
+const InternalClientCARevisionAnnotation = "db.infrastructure.opendatahub.io/client-ca-revision"
 
 // ResolveClientCertificateIssuer returns the issuance namespace and issuer
 // for a ClientCertificate claim against provider. Password claims must not
@@ -97,7 +109,7 @@ func resolveInternalClientCertificateIssuer(
 	}
 
 	return ClientCertificateIssuer{
-		Namespace: InternalNamespace(provider, operatorNamespace),
+		Namespace: operatorNamespace,
 		IssuerRef: normalizeIssuerRef(infraApi.CertManagerIssuerRef{
 			Name: InternalClientCAIssuerName(provider.Name),
 		}),
@@ -182,11 +194,13 @@ func RequireClientCertificateServerTrust(providerName string, cfg postgres.Confi
 
 // GetClientCertificateIssuer loads the resolved namespaced Issuer.
 // NotFound becomes IssuerNotFound so the claim can wait and requeue.
+// Callers that need Issuer fields (for example CA secretName) should reuse
+// the returned object instead of fetching the Issuer again.
 func GetClientCertificateIssuer(
 	ctx context.Context,
 	reader client.Reader,
 	resolved ClientCertificateIssuer,
-) error {
+) (*unstructured.Unstructured, error) {
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(issuerGVK(resolved.IssuerRef))
 
@@ -194,16 +208,16 @@ func GetClientCertificateIssuer(
 
 	err := reader.Get(ctx, key, obj)
 	if apierrors.IsNotFound(err) {
-		return claimerrors.IssuerNotFound{
+		return nil, claimerrors.IssuerNotFound{
 			Name:      resolved.IssuerRef.Name,
 			Namespace: key.Namespace,
 			Kind:      resolved.IssuerRef.Kind,
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("getting %s %q: %w", resolved.IssuerRef.Kind, key.String(), err)
+		return nil, fmt.Errorf("getting %s %q: %w", resolved.IssuerRef.Kind, key.String(), err)
 	}
-	return nil
+	return obj, nil
 }
 
 // ClientCertificateIssuanceBlocker returns a short cert-manager reason when
@@ -310,6 +324,16 @@ func DesiredClientCertificate(
 	claimAnnotations := map[string]any{
 		labels.ClaimName: claim.Name,
 	}
+	uris := []any{clientCertificateURI(claim.UID)}
+	if issuer.CARevision != "" {
+		// cert-manager reissues on a URI SAN change, even with the same Issuer
+		// and issuance Secret. The claim's original identity stays in the leaf.
+		uri := clientCARevisionURI(issuer.CARevision)
+		if issuer.CAAttempt != "" {
+			uri += ":" + issuer.CAAttempt
+		}
+		uris = append(uris, uri)
+	}
 
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": gvk.CertManagerCertificate.GroupVersion().String(),
@@ -327,7 +351,7 @@ func DesiredClientCertificate(
 				"annotations": maps.Clone(claimAnnotations),
 			},
 			"commonName": RoleNameForClientCertificate(claim.UID),
-			"uris":       []any{clientCertificateURI(claim.UID)},
+			"uris":       uris,
 			"usages":     []any{"client auth"},
 			"privateKey": map[string]any{
 				"rotationPolicy": "Always",
@@ -345,9 +369,184 @@ func clientCertificateURI(uid types.UID) string {
 	return "urn:opendatahub:databaseclaim:" + string(uid)
 }
 
+func clientCARevisionURI(revision string) string {
+	return "urn:opendatahub:client-ca:" + revision
+}
+
+func clientCARevisionAttempt(uri, revision string) (string, bool) {
+	base := clientCARevisionURI(revision)
+	if uri == base {
+		return "", true
+	}
+	return strings.CutPrefix(uri, base+":")
+}
+
+// InternalClientCertificateAttempt keeps the last requested attempt unless the
+// issuance Secret contains its leaf signed by a different CA. Changing the URI
+// for that response asks cert-manager to reissue even if the signer cache lagged.
+func InternalClientCertificateAttempt(
+	ctx context.Context, reader client.Reader, uid types.UID, issuer ClientCertificateIssuer, caPEM []byte,
+) (string, error) {
+	if issuer.CARevision == "" || uid == "" {
+		return "", nil
+	}
+	key := client.ObjectKey{Namespace: issuer.Namespace, Name: ClientCertificateName(uid)}
+	cert := &unstructured.Unstructured{}
+	cert.SetGroupVersionKind(gvk.CertManagerCertificate)
+	if err := reader.Get(ctx, key, cert); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	uris, _, err := unstructured.NestedStringSlice(cert.Object, "spec", "uris")
+	if err != nil {
+		return "", fmt.Errorf("reading Certificate %s URI SANs: %w", key, err)
+	}
+	for _, uri := range uris {
+		attempt, ok := clientCARevisionAttempt(uri, issuer.CARevision)
+		if !ok {
+			continue
+		}
+		issuance := &corev1.Secret{}
+		if err := reader.Get(ctx, key, issuance); err != nil {
+			return attempt, client.IgnoreNotFound(err)
+		}
+		leaf := parsePEMCertificate(issuance.Data[postgres.SecretKeyTLSCert])
+		root := parsePEMCertificate(caPEM)
+		if leaf == nil || root == nil || leaf.Subject.CommonName != RoleNameForClientCertificate(uid) {
+			return attempt, nil
+		}
+		for _, issuedURI := range leaf.URIs {
+			if issuedURI.String() == uri &&
+				(!bytes.Equal(leaf.RawIssuer, root.RawSubject) || leaf.CheckSignatureFrom(root) != nil) {
+				return fmt.Sprintf("%x", sha256.Sum256(leaf.Raw)), nil
+			}
+		}
+		return attempt, nil
+	}
+	return "", nil
+}
+
+// ClientCertificateHasCARevision reports whether cert-manager issued a leaf
+// with the requested CA revision, including when the same key signed both CAs.
+func ClientCertificateHasCARevision(certPEM []byte, revision string) bool {
+	leaf := parsePEMCertificate(certPEM)
+	if leaf == nil {
+		return false
+	}
+	for _, uri := range leaf.URIs {
+		if _, ok := clientCARevisionAttempt(uri.String(), revision); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// LoadInternalClientAuthConfig reads the provider-owned public trust and HBA
+// even while the signing Secret or cert-manager API is unavailable.
+func LoadInternalClientAuthConfig(
+	ctx context.Context, reader client.Reader, provider *infraApi.DatabaseProvider, operatorNamespace string,
+) (*corev1.ConfigMap, error) {
+	key := client.ObjectKey{
+		Namespace: InternalNamespace(provider, operatorNamespace),
+		Name:      InternalClientAuthConfigMapName(provider.Name),
+	}
+	config := &corev1.ConfigMap{}
+	if err := reader.Get(ctx, key, config); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(config, provider) {
+		return nil, nil
+	}
+	return config, nil
+}
+
+// InternalClientCAPEM returns the trust PostgreSQL uses to verify client leaves.
+func InternalClientCAPEM(
+	ctx context.Context, reader client.Reader, provider *infraApi.DatabaseProvider, operatorNamespace string,
+) ([]byte, error) {
+	config, err := LoadInternalClientAuthConfig(ctx, reader, provider, operatorNamespace)
+	if err != nil {
+		return nil, fmt.Errorf("reading Internal PostgreSQL client trust: %w", err)
+	}
+	if config == nil || config.Data[postgres.SecretKeyCA] == "" {
+		return nil, claimerrors.CertificateNotReady{Detail: "Internal PostgreSQL client CA trust is unavailable"}
+	}
+	caPEM := []byte(config.Data[postgres.SecretKeyCA])
+	if _, err := issuerCARoots(caPEM); err != nil {
+		return nil, err
+	}
+	return caPEM, nil
+}
+
+// ClientCertificateIssuerCAPEM loads the CA certificate PEM from issuerObj's
+// spec.ca.secretName Secret (tls.crt). Pass the Issuer already returned by
+// GetClientCertificateIssuer; this function does not re-fetch it. A missing
+// or empty CA Secret is CertificateNotReady so the claim waits. The returned
+// PEM may contain a bundle; callers that verify leaves must use only the
+// first certificate as the trust anchor (see ValidateClientCertificatePair).
+func ClientCertificateIssuerCAPEM(
+	ctx context.Context,
+	reader client.Reader,
+	issuerObj *unstructured.Unstructured,
+) ([]byte, error) {
+	if issuerObj == nil {
+		return nil, claimerrors.CertificateNotReady{Detail: "Issuer object is required"}
+	}
+	issuerKey := client.ObjectKeyFromObject(issuerObj)
+
+	secretName, found, err := unstructured.NestedString(issuerObj.Object, "spec", "ca", "secretName")
+	if err != nil {
+		return nil, fmt.Errorf("reading Issuer %q CA secretName: %w", issuerKey.String(), err)
+	}
+	if !found || secretName == "" {
+		return nil, claimerrors.CertificateNotReady{
+			Detail: "Issuer has no spec.ca.secretName; inspect Issuer " + issuerKey.Namespace + "/" + issuerKey.Name,
+		}
+	}
+
+	caSecret := &corev1.Secret{}
+	caKey := client.ObjectKey{Namespace: issuerObj.GetNamespace(), Name: secretName}
+	if err := reader.Get(ctx, caKey, caSecret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, claimerrors.CertificateNotReady{
+				Detail: "Issuer CA Secret not found; inspect Secret " + caKey.Namespace + "/" + caKey.Name,
+			}
+		}
+		return nil, fmt.Errorf("getting Issuer CA Secret %q: %w", caKey.String(), err)
+	}
+	caPEM := caSecret.Data[postgres.SecretKeyTLSCert]
+	if len(caPEM) == 0 {
+		return nil, claimerrors.CertificateNotReady{
+			Detail: "Issuer CA Secret is missing tls.crt; inspect Secret " + caKey.Namespace + "/" + caKey.Name,
+		}
+	}
+	if _, err := issuerCARoots(caPEM); err != nil {
+		return nil, err
+	}
+	return caPEM, nil
+}
+
 // ValidateClientCertificatePair reports whether certPEM/keyPEM are a matching
-// pair, currently valid, and issued for role (the PostgreSQL login / CN).
-func ValidateClientCertificatePair(certPEM, keyPEM []byte, role string) error {
+// pair, currently valid, issued for role (the PostgreSQL login / CN), and
+// signed by the current Issuer CA. When caPEM is a multi-certificate PEM
+// bundle, only the first certificate is the trust anchor (the signing CA
+// must come first in the Issuer CA Secret's tls.crt).
+func ValidateClientCertificatePair(certPEM, keyPEM []byte, role string, caPEM []byte) error {
+	roots, err := issuerCARoots(caPEM)
+	return validateClientCertificatePair(certPEM, keyPEM, role, roots, err)
+}
+
+// ValidateInternalClientCertificatePair checks an already published credential
+// against all roots PostgreSQL trusts during Internal CA replacement.
+func ValidateInternalClientCertificatePair(certPEM, keyPEM []byte, role string, caPEM []byte) error {
+	roots := x509.NewCertPool()
+	var err error
+	if !roots.AppendCertsFromPEM(caPEM) {
+		err = claimerrors.CertificateInvalid{Detail: "Internal PostgreSQL client CA trust is not parseable"}
+	}
+	return validateClientCertificatePair(certPEM, keyPEM, role, roots, err)
+}
+
+func validateClientCertificatePair(certPEM, keyPEM []byte, role string, roots *x509.CertPool, trustErr error) error {
 	if len(certPEM) == 0 || len(keyPEM) == 0 {
 		return claimerrors.CertificateNotReady{}
 	}
@@ -369,5 +568,42 @@ func ValidateClientCertificatePair(certPEM, keyPEM []byte, role string) error {
 	if leaf.Subject.CommonName != role {
 		return claimerrors.CertificateInvalid{Detail: "certificate commonName does not match the claim role"}
 	}
+	if trustErr != nil {
+		return trustErr
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{
+		Roots:     roots,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		return claimerrors.CertificateInvalid{Detail: "leaf certificate is not signed by the current issuer CA"}
+	}
 	return nil
+}
+
+// issuerCARoots builds a root pool from only the first PEM certificate in
+// caPEM. Later certificates in a bundle are ignored so a leaf signed by an
+// ancestor (or sibling) CA in the same Secret does not verify.
+func issuerCARoots(caPEM []byte) (*x509.CertPool, error) {
+	if len(caPEM) == 0 {
+		return nil, claimerrors.CertificateNotReady{}
+	}
+	cert := parsePEMCertificate(caPEM)
+	if cert == nil {
+		return nil, claimerrors.CertificateInvalid{Detail: "issuer CA is not a parseable PEM certificate"}
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	return roots, nil
+}
+
+func parsePEMCertificate(certPEM []byte) *x509.Certificate {
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil
+	}
+	return cert
 }

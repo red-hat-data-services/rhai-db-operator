@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
 )
 
 const InternalPostgresReplicaCount int32 = 1
@@ -33,12 +34,13 @@ type Data struct {
 	ProviderName       string
 	ServiceAccountName string
 
-	Service  Service
-	PVC      PVC
-	InitDB   InitDB
-	Postgres Postgres
-	Network  NetworkPolicy
-	TLS      TLS
+	Service    Service
+	PVC        PVC
+	InitDB     InitDB
+	Postgres   Postgres
+	Network    NetworkPolicy
+	TLS        TLS
+	ClientAuth ClientAuth
 }
 
 type Service struct {
@@ -81,6 +83,11 @@ type TLS struct {
 	Certificate       Certificate
 }
 
+type ClientAuth struct {
+	ConfigMapName string
+	ConfigHash    string
+}
+
 type Certificate struct {
 	Name        string
 	Duration    *Duration
@@ -103,5 +110,8 @@ func Values(data Data) map[string]any {
 		"Postgres":           data.Postgres,
 		"Network":            data.Network,
 		"TLS":                data.TLS,
+		"ClientAuth":         data.ClientAuth,
+		"PasswordAuthHBA":    passwordAuthHBA,
+		"ClientAuthMinMajor": postgres.ClientCertificateGroupMinMajor,
 	}
 }
