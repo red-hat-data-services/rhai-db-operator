@@ -62,14 +62,22 @@ Mount the Secret as files in the component Pod. The Secret has discrete fields,
 not a connection URI. Password claims (the default) publish `host`, `port`,
 `user`, `password`, `dbname`, and `sslmode`. ClientCertificate `DatabaseClaim`s
 omit `password`, set `sslmode` to `verify-full`, and add `tls.crt`/`tls.key`;
-mount those as the driver's client certificate and key. `SchemaClaim` adds
-`schema` and stays password-based; a provider with a CA also adds `ca.crt`.
-Configure your PostgreSQL driver from these fields and use `schema` in
-migrations or the connection's search path. See the
+mount those as the driver's client certificate and key (and do not inject a
+password). Secret volume files are owned by root. For a root-running container,
+mount `tls.key` owner-only (`mode: 0600` or `0400`, or volume
+`defaultMode: 0600`). For a non-root container, set Pod
+`securityContext.fsGroup` to the container's GID and use group-readable mode
+`0640` (or less); `0600` leaves the key unreadable to that process. World bits
+(`0644` and looser) make libpq reject the key. Administrator setup for External
+client certificates is in
+[External client-certificate login](external-client-certificates.md).
+`SchemaClaim` adds `schema` and stays password-based; a provider with a CA also
+adds `ca.crt`. Configure your PostgreSQL driver from these fields and use
+`schema` in migrations or the connection's search path. See the
 [credential contract](../ARCHITECTURE.md#credential-contract).
 
-This Job is a runnable connection and migration check. Save it as
-`database-check.yaml` after creating the claim above:
+This Job is a runnable password-claim connection and migration check. Save it
+as `database-check.yaml` after creating the claim above:
 
 ```yaml
 apiVersion: batch/v1
@@ -124,10 +132,11 @@ conditions. For `sslmode=verify-full`, the consumer must trust the mounted
 `ca.crt` and connect using the Secret's `host` value so hostname verification
 succeeds. Do not print the password or assembled connection string in logs.
 
-For a `DatabaseClaim`, use the [claim example](installation-and-usage.md#request-a-database)
-and mount its Secret, which defaults to the claim name. It has no `schema` key.
-Use the same connection fields in the Job above, omit the `schema` file read,
-and migrate into an application-owned schema:
+For a password `DatabaseClaim`, use the
+[claim example](installation-and-usage.md#request-a-database) and mount its
+Secret, which defaults to the claim name. It has no `schema` key. Reuse the
+Job above: change `secretName`, omit the `schema` file read, and migrate into
+an application-owned schema:
 
 ```sql
 CREATE SCHEMA IF NOT EXISTS app_owned;
@@ -136,22 +145,76 @@ CREATE TABLE IF NOT EXISTS app_owned.adopter_check (value integer PRIMARY KEY);
 
 Do not assume a `DatabaseClaim` role can create objects in `public`.
 
+For a ClientCertificate `DatabaseClaim`, the Secret has no `password`, so the
+Job above fails with `fe_sendauth: no password supplied`. Adapt it: drop
+`PGPASSWORD`, point `secretName` at the claim Secret, set the key mode for
+your process user, and export the client TLS paths:
+
+```sh
+export PGHOST="$(cat /db/host)"
+export PGPORT="$(cat /db/port)"
+export PGUSER="$(cat /db/user)"
+export PGDATABASE="$(cat /db/dbname)"
+export PGSSLMODE="$(cat /db/sslmode)"
+export PGSSLROOTCERT=/db/ca.crt
+export PGSSLCERT=/db/tls.crt
+export PGSSLKEY=/db/tls.key
+```
+
+Root-running Job (like the example above): `defaultMode: 0600` (or
+`mode: 0600` on the `tls.key` item) is enough. Non-root component: set
+`fsGroup` and `0640` so the process can read the root-owned key; libpq accepts
+that mode when the file is owned by root.
+
+```yaml
+      # Non-root component. Replace 1001 with the container's GID.
+      securityContext:
+        fsGroup: 1001
+      volumes:
+      - name: database
+        secret:
+          secretName: analytics   # DatabaseClaim name
+          defaultMode: 0640
+```
+
+Keep the schema / SQL changes above; only the auth and TLS env differ from the
+password Job.
+
 ## Handle credential changes and removal
 
-If a claim Secret is lost, reconciliation can recreate it with a different
-password. A long-running component must reload changed Secret data and replace
-its connection pool, or restart its Pods to read the new credentials. Values
-loaded into environment variables at Pod creation do not update in that Pod.
-The operator does not provide scheduled or user-triggered credential rotation.
+Watch the claim Secret in place. The Secret name does not change when
+credentials rotate. Detect updates with `resourceVersion` or changed mounted
+files. Values loaded into environment variables at Pod creation do not update
+in that Pod; reload the connection pool or restart Pods so new sessions read
+the current Secret.
+
+If a password claim Secret is lost, reconciliation can recreate it with a
+different password. For ClientCertificate `DatabaseClaim`s, cert-manager renews
+the leaf on the Certificate's schedule and the operator writes the new
+`tls.crt` and `tls.key` together into the same Secret. There is no
+user-triggered rotation API. Open new connections after a renewal; existing
+sessions keep the previous leaf until they close.
+
+`Provisioned=True` with a message that published credentials still connect
+while issuance is blocked means the mounted pair should still work. Treat that
+as a renewal or signer problem to investigate, not as a signal to tear down
+the component's connections.
 
 Keep the claim's bound `DatabaseProvider` available until the claim is deleted.
-Then the operator can remove the PostgreSQL role and credentials Secret. If the
-provider is missing, cleanup removes the Secret but cannot revoke or drop the
-role or delete claim data, even with `deletionPolicy: Delete`. Previously issued
-credentials and active sessions may retain access while PostgreSQL is reachable.
-An administrator must disable login, terminate active sessions, and drop the
-orphaned role; if `Delete` was requested, also remove the eligible schema or
-named database.
+Then the operator removes the PostgreSQL role, stops client-certificate
+issuance, and deletes the credentials Secret. New connections with the old
+credentials fail after successful cleanup. If the provider is missing, cleanup
+removes the Secret but cannot revoke or drop the role or delete claim data,
+even with `deletionPolicy: Delete`. Previously issued credentials and active
+sessions may retain access while PostgreSQL is reachable. An administrator
+must disable login, terminate active sessions, and drop the orphaned role; if
+`Delete` was requested, also remove the eligible schema or named database.
+
+If a deleting claim stays Terminating with `Provisioned=False` and
+`Reason=ClaimCleanupFailed`, PostgreSQL or RBAC cleanup did not finish. Keep
+the claim until an administrator resolves the reported error (typically drop
+the role on an External provider); the finalizer remains until cleanup
+succeeds.
 
 Claim data is retained by default. Set `spec.deletionPolicy: Delete` only when
 the component intends the operator to delete its eligible schema or named

@@ -25,10 +25,12 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/url"
 	"testing"
 	"time"
 
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -62,7 +64,7 @@ func TestResolveClientCertificateIssuer_Internal(t *testing.T) {
 
 	got, err := controller.ResolveClientCertificateIssuer(provider, testOperatorNamespace)
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(got.Namespace).To(Equal("opendatahub-db"))
+	g.Expect(got.Namespace).To(Equal(testOperatorNamespace))
 	g.Expect(got.IssuerRef.Name).To(Equal("rhai-db-client-ca"))
 	g.Expect(got.IssuerRef.Kind).To(Equal("Issuer"))
 	g.Expect(got.IssuerRef.Group).To(Equal("cert-manager.io"))
@@ -286,20 +288,23 @@ func TestGetClientCertificateIssuer(t *testing.T) {
 		issuerObj := certManagerObject(gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")
 		g.Expect(cli.Create(context.Background(), issuerObj)).To(Succeed())
 
-		g.Expect(controller.GetClientCertificateIssuer(context.Background(), cli, controller.ClientCertificateIssuer{
+		got, err := controller.GetClientCertificateIssuer(context.Background(), cli, controller.ClientCertificateIssuer{
 			Namespace: "opendatahub-db",
 			IssuerRef: infraApi.CertManagerIssuerRef{
 				Name:  "rhai-db-client-ca",
 				Kind:  gvk.CertManagerIssuer.Kind,
 				Group: gvk.CertManagerIssuer.Group,
 			},
-		})).To(Succeed())
+		})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(got.GetName()).To(Equal("rhai-db-client-ca"))
+		g.Expect(got.GetNamespace()).To(Equal("opendatahub-db"))
 	})
 
 	t.Run("namespaced Issuer not found", func(t *testing.T) {
 		g := NewWithT(t)
 		cli := fake.NewClientBuilder().Build()
-		err := controller.GetClientCertificateIssuer(context.Background(), cli, controller.ClientCertificateIssuer{
+		got, err := controller.GetClientCertificateIssuer(context.Background(), cli, controller.ClientCertificateIssuer{
 			Namespace: "opendatahub-db",
 			IssuerRef: infraApi.CertManagerIssuerRef{
 				Name:  "missing",
@@ -307,6 +312,7 @@ func TestGetClientCertificateIssuer(t *testing.T) {
 				Group: gvk.CertManagerIssuer.Group,
 			},
 		})
+		g.Expect(got).To(BeNil())
 		g.Expect(err).To(MatchError(claimerrors.IssuerNotFound{
 			Name:      "missing",
 			Namespace: "opendatahub-db",
@@ -503,8 +509,182 @@ func TestDesiredClientCertificate(t *testing.T) {
 
 func TestValidateClientCertificatePair_EmptyIsNotReady(t *testing.T) {
 	g := NewWithT(t)
-	g.Expect(controller.ValidateClientCertificatePair(nil, nil, "role")).
+	g.Expect(controller.ValidateClientCertificatePair(nil, nil, "role", nil)).
 		To(MatchError(claimerrors.CertificateNotReady{}))
+}
+
+func TestInternalClientCertificateRetriesLeafSignedByPreviousCA(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	const revision = "replacement"
+	claim := &infraApi.DatabaseClaim{ObjectMeta: metav1.ObjectMeta{Name: "analytics", Namespace: "app", UID: "claim-uid"}}
+	role := controller.RoleNameForClientCertificate(claim.UID)
+	issuer := controller.ClientCertificateIssuer{
+		Namespace:  testOperatorNamespace,
+		IssuerRef:  infraApi.CertManagerIssuerRef{Name: "rhai-db-client-ca"},
+		CARevision: revision,
+	}
+	previousCA, previousKey := testCA(t, "client-ca")
+	activeCA, activeKey := testCA(t, "client-ca")
+	cert := controller.DesiredClientCertificate(claim, issuer)
+	key := client.ObjectKeyFromObject(cert)
+	issuance := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+	cli := fake.NewClientBuilder().WithObjects(cert, issuance).Build()
+	g.Expect(cli.Get(ctx, key, issuance)).To(Succeed())
+
+	updateLeaf := func(ca []byte, signingKey *ecdsa.PrivateKey, uri string) {
+		parsed, err := url.Parse(uri)
+		g.Expect(err).NotTo(HaveOccurred())
+		certPEM, keyPEM := leafSignedBy(t, role, ca, signingKey, parsed)
+		issuance.Data = map[string][]byte{postgres.SecretKeyTLSCert: certPEM, postgres.SecretKeyTLSKey: keyPEM}
+		g.Expect(cli.Update(ctx, issuance)).To(Succeed())
+	}
+	attempt := func() string {
+		value, err := controller.InternalClientCertificateAttempt(ctx, cli, claim.UID, issuer, activeCA)
+		g.Expect(err).NotTo(HaveOccurred())
+		return value
+	}
+	applyAttempt := func(value string) string {
+		g.Expect(cli.Get(ctx, key, cert)).To(Succeed())
+		issuer.CAAttempt = value
+		desired := controller.DesiredClientCertificate(claim, issuer)
+		uris, _, err := unstructured.NestedStringSlice(desired.Object, "spec", "uris")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(uris).To(HaveLen(2))
+		g.Expect(unstructured.SetNestedStringSlice(cert.Object, uris, "spec", "uris")).To(Succeed())
+		g.Expect(cli.Update(ctx, cert)).To(Succeed())
+		return uris[1]
+	}
+
+	updateLeaf(previousCA, previousKey, "urn:opendatahub:client-ca:previous")
+	g.Expect(attempt()).To(BeEmpty(), "the current request is still pending")
+	updateLeaf(previousCA, previousKey, "urn:opendatahub:client-ca:replacement")
+	firstRetry := attempt()
+	g.Expect(firstRetry).NotTo(BeEmpty())
+	g.Expect(attempt()).To(Equal(firstRetry), "the same response produces the same retry")
+	firstRetryURI := applyAttempt(firstRetry)
+	g.Expect(firstRetryURI).NotTo(Equal("urn:opendatahub:client-ca:replacement"))
+	g.Expect(attempt()).To(Equal(firstRetry), "wait for the requested attempt's response")
+
+	updateLeaf(previousCA, previousKey, firstRetryURI)
+	secondRetry := attempt()
+	g.Expect(secondRetry).NotTo(BeEmpty())
+	g.Expect(secondRetry).NotTo(Equal(firstRetry))
+	secondRetryURI := applyAttempt(secondRetry)
+	updateLeaf(activeCA, activeKey, secondRetryURI)
+	g.Expect(attempt()).To(Equal(secondRetry), "keep the successful URI to avoid an extra issuance")
+	g.Expect(controller.ClientCertificateHasCARevision(issuance.Data[postgres.SecretKeyTLSCert], revision)).To(BeTrue())
+}
+
+func TestValidateClientCertificatePair_RequiresCurrentIssuerCA(t *testing.T) {
+	g := NewWithT(t)
+	const role = "c_claim_role"
+
+	caCert, caKey := testCA(t, "client-ca")
+	leafCert, leafKey := leafSignedBy(t, role, caCert, caKey)
+	g.Expect(controller.ValidateClientCertificatePair(leafCert, leafKey, role, caCert)).
+		NotTo(HaveOccurred())
+
+	otherCA, _ := testCA(t, "other-ca")
+	g.Expect(controller.ValidateClientCertificatePair(leafCert, leafKey, role, otherCA)).
+		To(MatchError(claimerrors.CertificateInvalid{
+			Detail: "leaf certificate is not signed by the current issuer CA",
+		}))
+}
+
+func TestValidateClientCertificatePair_TrustsOnlyFirstCertInBundle(t *testing.T) {
+	g := NewWithT(t)
+	const role = "c_claim_role"
+
+	signingCA, signingKey := testCA(t, "signing-ca")
+	otherCA, otherKey := testCA(t, "other-ca")
+	bundle := append(append([]byte{}, signingCA...), otherCA...)
+
+	okLeaf, okKey := leafSignedBy(t, role, signingCA, signingKey)
+	g.Expect(controller.ValidateClientCertificatePair(okLeaf, okKey, role, bundle)).
+		NotTo(HaveOccurred())
+
+	badLeaf, badKey := leafSignedBy(t, role, otherCA, otherKey)
+	g.Expect(controller.ValidateClientCertificatePair(badLeaf, badKey, role, bundle)).
+		To(MatchError(claimerrors.CertificateInvalid{
+			Detail: "leaf certificate is not signed by the current issuer CA",
+		}))
+}
+
+func TestClientCertificateIssuerCAPEM(t *testing.T) {
+	g := NewWithT(t)
+	caCert, _ := testCA(t, "client-ca")
+	issuer := certManagerObject(gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")
+	g.Expect(unstructured.SetNestedField(issuer.Object, "rhai-db-client-ca", "spec", "ca", "secretName")).To(Succeed())
+	caSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "rhai-db-client-ca", Namespace: "opendatahub-db"},
+		Data:       map[string][]byte{postgres.SecretKeyTLSCert: caCert},
+	}
+	cli := fake.NewClientBuilder().WithObjects(caSecret).Build()
+
+	got, err := controller.ClientCertificateIssuerCAPEM(context.Background(), cli, issuer)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(got).To(Equal(caCert))
+}
+
+func TestClientCertificateIssuerCAPEM_MissingCASecret(t *testing.T) {
+	g := NewWithT(t)
+	issuer := certManagerObject(gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")
+	g.Expect(unstructured.SetNestedField(issuer.Object, "rhai-db-client-ca", "spec", "ca", "secretName")).To(Succeed())
+	cli := fake.NewClientBuilder().Build()
+
+	_, err := controller.ClientCertificateIssuerCAPEM(context.Background(), cli, issuer)
+	g.Expect(err).To(MatchError(claimerrors.CertificateNotReady{
+		Detail: "Issuer CA Secret not found; inspect Secret opendatahub-db/rhai-db-client-ca",
+	}))
+}
+
+func testCA(t *testing.T, cn string) (certPEM []byte, key *ecdsa.PrivateKey) {
+	t.Helper()
+	g := NewWithT(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	g.Expect(err).NotTo(HaveOccurred())
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	g.Expect(err).NotTo(HaveOccurred())
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), key
+}
+
+func leafSignedBy(
+	t *testing.T, cn string, caCertPEM []byte, caKey *ecdsa.PrivateKey, uris ...*url.URL,
+) (certPEM, keyPEM []byte) {
+	t.Helper()
+	g := NewWithT(t)
+	block, _ := pem.Decode(caCertPEM)
+	g.Expect(block).NotTo(BeNil())
+	caCert, err := x509.ParseCertificate(block.Bytes)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	g.Expect(err).NotTo(HaveOccurred())
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		URIs:         uris,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+	g.Expect(err).NotTo(HaveOccurred())
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	g.Expect(err).NotTo(HaveOccurred())
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 }
 
 func TestDesiredClientCertificate_IncompleteInput(t *testing.T) {

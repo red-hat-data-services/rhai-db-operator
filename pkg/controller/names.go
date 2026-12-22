@@ -117,6 +117,10 @@ func InternalClientCAIssuerName(providerName string) string {
 	return providerName + "-client-ca"
 }
 
+func InternalClientAuthConfigMapName(providerName string) string {
+	return providerName + "-client-auth"
+}
+
 func InternalTLSCertificateName(providerName string) string {
 	return providerName + "-tls"
 }
