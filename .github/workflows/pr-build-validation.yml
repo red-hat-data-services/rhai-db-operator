@@ -1,0 +1,214 @@
+name: PR Build Validation
+
+# No paths filter: a required status check strands the PR if the filter
+# excludes it. Skip decisions are made in check-skip from the diff.
+on:
+  pull_request:
+    # Bot-applied labels must not abort a running build.
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+
+permissions:
+  contents: read
+
+env:
+  SIM_IMAGE_TAG: odh-db-operator:sim-pr
+
+jobs:
+  check-skip:
+    name: Skip Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      should-skip: ${{ steps.decide.outputs.should-skip }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # diffs against merge base
+          persist-credentials: false
+
+      - id: decide
+        env:
+          # PR text is attacker-controlled; pass via env, never interpolate into run:.
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          # Manual runs carry no pull_request payload; never skip them.
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "manual run; not skipping" >&2
+            echo "should-skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$PR_TITLE" == *"[skip konflux-sim]"* ]] || \
+             [[ ",${PR_LABELS}," == *",skip-konflux-sim,"* ]]; then
+            echo "skip requested via PR title or label" >&2
+            echo "should-skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # .tekton/** is not irrelevant: a PipelineRun change changes what Konflux builds.
+          merge_base="$(git merge-base HEAD "origin/${BASE_REF}")"
+          # --no-renames: a rename reports only the destination, so moving
+          # operator.go to docs/operator.md would look docs-only and skip.
+          changed_files="$(git diff --no-renames --name-only "${merge_base}" HEAD)" || exit 1
+          irrelevant_re='^(docs/|.*\.md$|\.gitignore$|\.golangci\.yml$|semgrep\.yaml$)'
+          if grep -Eqv "$irrelevant_re" <<<"$changed_files"; then
+            echo "relevant changes present; running validation" >&2
+            echo "should-skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "only docs/markdown/lint-config files changed; skipping" >&2
+            echo "should-skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  hermetic-preflight:
+    name: Hermetic Go Preflight
+    needs: check-skip
+    if: needs.check-skip.outputs.should-skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve builder Go version from the Containerfile
+        id: goversion
+        run: |
+          set -euo pipefail
+          # go-version-file: go.mod installs whatever go.mod requests, not what the builder image provides.
+          ver="$(sed -nE 's/^FROM golang:([0-9.]+).*/\1/p' Containerfile | head -1)"
+          [ -n "$ver" ] || { echo "no golang builder version found in Containerfile" >&2; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ steps.goversion.outputs.version }}
+
+      - name: Prove the build survives with no network
+        run: bash scripts/validate-build.sh preflight
+
+  build-image:
+    name: Build Konflux Image
+    needs: [check-skip, hermetic-preflight]
+    if: |
+      needs.check-skip.outputs.should-skip != 'true' &&
+      needs.hermetic-preflight.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the PipelineRun's image
+        run: bash scripts/validate-build.sh image
+        env:
+          CONTAINER_TOOL: docker
+
+      - name: Export image
+        run: |
+          set -euo pipefail
+          docker save "$SIM_IMAGE_TAG" | gzip > /tmp/konflux-image.tar.gz
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: konflux-image
+          path: /tmp/konflux-image.tar.gz
+          if-no-files-found: error
+
+  container-smoke:
+    name: Container Smoke
+    needs: [check-skip, build-image]
+    if: |
+      needs.check-skip.outputs.should-skip != 'true' &&
+      needs.build-image.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: konflux-image
+          path: /tmp
+
+      - name: Smoke the built image
+        run: |
+          set -euo pipefail
+          docker load < /tmp/konflux-image.tar.gz
+          bash scripts/validate-build.sh smoke
+        env:
+          CONTAINER_TOOL: docker
+
+  chart-render-contract:
+    name: Chart Render Contract
+    needs: check-skip
+    if: needs.check-skip.outputs.should-skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          # make helm-tool installs the pinned Helm; the version lives in the Makefile.
+          go-version-file: go.mod
+
+      - name: Assert the rendered chart honors its contracts
+        run: bash scripts/validate-build.sh chart
+
+  summary:
+    # Fail-closed: GitHub treats plain 'skipped' as passing, so a dependency
+    # failure would otherwise let this report green.
+    name: Build Validation Summary
+    needs:
+      [check-skip, hermetic-preflight, build-image, container-smoke, chart-render-contract]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Account for every validation job
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "$NEEDS" | jq .
+          gate="$(jq -r '."check-skip".result' <<<"$NEEDS")"
+          if [ "$gate" != "success" ]; then
+            echo "❌ check-skip result was '$gate'; the gate must itself succeed" >&2
+            exit 1
+          fi
+          skip="$(jq -r '."check-skip".outputs."should-skip"' <<<"$NEEDS")"
+          if [ "$skip" = "true" ]; then
+            expect=skipped
+          else
+            expect=success
+          fi
+          bad="$(jq -r --arg expect "$expect" 'to_entries[]
+            | select(.key != "check-skip" and .key != "summary")
+            | select(.value.result != $expect)
+            | "\(.key)=\(.value.result)"' <<<"$NEEDS")"
+          echo "Job results (expected '$expect' for all validation jobs):"
+          jq -r 'to_entries[] | select(.key != "summary") | "  \(.key): \(.value.result)"' <<<"$NEEDS"
+          if [ -n "$bad" ]; then
+            echo "❌ unexpected job results (dependency-skipped jobs count as failures; see the failed root job):" >&2
+            echo "$bad" >&2
+            exit 1
+          fi
+          echo "✅ build validation accounted for (skip=$skip)"

@@ -21,6 +21,7 @@ envtest packages and needs their environments.
 
 | Suite | Command | What it checks | Environment |
 | --- | --- | --- | --- |
+| Build validation | `bash scripts/validate-build.sh all` | Hermetic Go preflight, the Konflux image build, container smoke, and chart render contracts. See [docs/build-validation.md](docs/build-validation.md). | No cluster. |
 | Unit | `make test` | Go packages outside `test/integration`, `test/envtest`, and `test/e2e`. | No cluster. |
 | Envtest | `make test-envtest` | Reconciliation against a local Kubernetes API server and etcd. | No external cluster; downloads its selected API server/etcd assets on demand. |
 | Integration | `make test-integration` | Operator behavior against the current kubeconfig cluster. | Dedicated test cluster and matching `TEST_INTEGRATION_CONTEXT`. |
